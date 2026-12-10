@@ -111,8 +111,8 @@ Refs like `e1`, `e2` are stable identifiers for page elements:
 
 - `userId` isolates cookies/storage between users
 - `sessionKey` groups tabs by conversation/task (legacy: `listItemId` also accepted)
-- Sessions timeout after 30 minutes of inactivity
-- Delete all user data: `DELETE /sessions/:userId`
+- Sessions timeout after 10 minutes of inactivity
+- Close and checkpoint a live session with `DELETE /sessions/:userId`. Erase its persisted profile and traces with `DELETE /sessions/:userId/storage_state`. Backups and operator-staged files have separate retention.
 
 ## Running Engines
 
@@ -138,7 +138,7 @@ npx jest plugins/youtube          # Single plugin's tests
 
 ```bash
 docker build -t camofox-browser .
-docker run -p 9377:9377 camofox-browser
+make up  # requires the tenant, credential, allowed origins and reviewed archive digest described in README.md
 ```
 
 ## Key Files
@@ -242,7 +242,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
 - **Public domain list** (~120 entries) determines which domains are shown verbatim vs HMAC-hashed
 - **Tests**: `tests/unit/crashRelay.test.js` (telemetry client), `tests/unit/crashRelayWorker.test.js` (worker contract), `tests/unit/noSecrets.test.js` (asserts no key material in shipped files)
 - Self-hosted endpoint: see README "Self-hosted telemetry endpoint" section
-- Disable with `CAMOFOX_CRASH_REPORT_ENABLED=false`
+- Enable with `CAMOFOX_CRASH_REPORT_ENABLED=true`
 
 ## Code Separation Conventions
 
@@ -257,7 +257,7 @@ When adding features that need env vars or subprocesses, put that code in a `lib
 
 ## Plugin System
 
-Plugins extend camofox-browser with new endpoints, background processes, and lifecycle hooks. The server auto-loads all plugins from `plugins/<name>/index.js` on startup.
+Plugins extend camofox-browser with new endpoints, background processes, and lifecycle hooks. The server loads explicitly configured plugins from `plugins/<name>/index.js` before it listens.
 
 ### Creating a Plugin
 
@@ -445,7 +445,7 @@ Both are run by `scripts/install-plugin-deps.sh` during Docker build.
 ```
 
 - **`plugins`** -- array of plugin directory names to load. Only these are loaded at startup and have deps installed during build.
-- If the file is missing or has no `plugins` key, **all** plugins in `plugins/` are loaded (backward-compatible).
+- Startup requires a valid explicit plugin list and successful registration of each enabled plugin.
 - This is camofox's own config. `openclaw.plugin.json` is separate -- it tells the OpenClaw Gateway how to configure camofox as an external service.
 
 ### Installing Plugins

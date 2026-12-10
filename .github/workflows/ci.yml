@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [master]
   pull_request:
@@ -30,6 +31,9 @@ jobs:
       - name: Verify standalone MCP package
         run: npm run test:mcp
 
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev
+
       - name: Audit standalone MCP package
         run: |
           npm ci --prefix mcp --ignore-scripts
@@ -39,7 +43,7 @@ jobs:
         run: |
           npm install --no-save jest-junit
           node --experimental-vm-modules node_modules/.bin/jest \
-            --testPathPatterns='tests/unit|plugins' \
+            --testPathPatterns='tests/unit|plugins|scripts' \
             --testPathIgnorePatterns='security\.test|tabRecycling\.test|cookies\.test' \
             --forceExit
         env:

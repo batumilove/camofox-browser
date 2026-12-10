@@ -1,5 +1,5 @@
 import { describe, expect, jest, test } from '@jest/globals';
-import { createPageWithSessionRecovery } from '../../lib/new-page-recovery.js';
+import { closeRetrySession, createPageWithSessionRecovery } from '../../lib/new-page-recovery.js';
 
 const isTimeoutError = err => err.code === 'timeout';
 const isDeadContextError = err => err.code === 'dead_context';
@@ -88,4 +88,16 @@ describe('createPageWithSessionRecovery', () => {
 
     expect(destroySession).not.toHaveBeenCalled();
   });
+});
+
+test('only the retry that still owns the mapped session may close it', async () => {
+  const original = {};
+  const replacement = {};
+  const sessions = new Map([['reader', original]]);
+  const close = jest.fn(async () => { sessions.set('reader', replacement); });
+  const first = closeRetrySession(sessions, 'reader', original, close);
+  const second = closeRetrySession(sessions, 'reader', original, close);
+  expect(await Promise.all([first, second])).toEqual([true, false]);
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(sessions.get('reader')).toBe(replacement);
 });

@@ -11,44 +11,44 @@
  *   GET  /health  -- health check
  *
  * Env secrets (set via `wrangler secret put`):
- *   GH_APP_ID, GH_INSTALL_ID, GH_PRIVATE_KEY
+ *   REPORT_TOKEN, GH_APP_ID, GH_INSTALL_ID, GH_PRIVATE_KEY
  *
- * Source: https://github.com/jo-inc/camofox-browser/blob/main/workers/crash-reporter/index.ts
+ * Source: https://github.com/batumilove/camofox-browser/blob/master/workers/crash-reporter/index.ts
  */
 
 interface Env {
   GH_APP_ID: string;
   GH_INSTALL_ID: string;
   GH_PRIVATE_KEY: string;
-  GH_REPO?: string; // default: jo-inc/camofox-browser
+  GH_REPO: string;
+  REPORT_TOKEN: string;
+  REPORTS: DurableObjectNamespace;
 }
 
-// --- Rate limiting (in-memory, per-isolate) ---
-const ipBuckets = new Map<string, number[]>();
-const MAX_PER_IP_PER_HOUR = 30;
+const HOUR_MS = 3_600_000;
+const MAX_REPORT_BYTES = 96 * 1024;
 
-function rateLimit(ip: string): boolean {
-  const now = Date.now();
-  let timestamps = ipBuckets.get(ip) || [];
-  timestamps = timestamps.filter((t) => t > now - 3_600_000);
-  if (timestamps.length >= MAX_PER_IP_PER_HOUR) return false;
-  timestamps.push(now);
-  ipBuckets.set(ip, timestamps);
-  return true;
-}
-
-// --- Dedup (in-memory, 1-hour window) ---
-const recentSignatures = new Map<string, number>();
-
-function isDuplicate(signature: string): boolean {
-  const now = Date.now();
-  // Sweep old entries
-  for (const [sig, ts] of recentSignatures) {
-    if (ts < now - 3_600_000) recentSignatures.delete(sig);
+async function readReport(request: Request): Promise<CrashReport | null> {
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_REPORT_BYTES) {
+        await reader.cancel();
+        throw new RangeError("report too large");
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return validatePayload(JSON.parse(text + decoder.decode()));
+  } finally {
+    reader.releaseLock();
   }
-  if (recentSignatures.has(signature)) return true;
-  recentSignatures.set(signature, now);
-  return false;
 }
 
 // --- GitHub App JWT ---
@@ -107,16 +107,13 @@ function isValidType(type: string): boolean {
 interface CrashReport {
   type: string;
   signature: string;
-  title: string;
-  body: string;
-  labels: string[];
-  version?: string;
+  version: string;
 }
 
 const MIN_VERSION = "1.10.0";
 
 function isVersionAllowed(version?: string): boolean {
-  if (!version) return false;
+  if (!version || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version)) return false;
   const parts = version.split(".").map(Number);
   const min = MIN_VERSION.split(".").map(Number);
   for (let i = 0; i < 3; i++) {
@@ -131,19 +128,8 @@ function validatePayload(data: unknown): CrashReport | null {
   const d = data as Record<string, unknown>;
   if (typeof d.type !== "string" || !isValidType(d.type)) return null;
   if (typeof d.signature !== "string" || !/^[0-9a-f]{8}$/.test(d.signature)) return null;
-  if (typeof d.title !== "string" || d.title.length === 0 || d.title.length > 256) return null;
-  if (typeof d.body !== "string" || d.body.length > 65536) return null;
-  if (!Array.isArray(d.labels) || d.labels.some((l) => typeof l !== "string")) return null;
-  const version = typeof d.version === "string" ? d.version : undefined;
-  if (!isVersionAllowed(version)) return null;
-  return {
-    type: d.type,
-    signature: d.signature,
-    title: d.title,
-    body: d.body,
-    labels: (d.labels as string[]).slice(0, 5),
-    version,
-  };
+  if (d.type.length > 64 || typeof d.version !== "string" || !isVersionAllowed(d.version)) return null;
+  return { type: d.type, signature: d.signature, version: d.version };
 }
 
 // --- Issue creation ---
@@ -156,7 +142,7 @@ async function findExistingIssue(token: string, repo: string, signature: string)
       "User-Agent": "camofox-telemetry",
     },
   });
-  if (!resp.ok) return null;
+  if (!resp.ok) throw new Error("Issue search failed");
   const data = (await resp.json()) as { items?: { number: number }[] };
   return data.items?.[0]?.number ?? null;
 }
@@ -222,65 +208,102 @@ export default {
       return Response.json({
         commit: COMMIT_SHA,
         sha256: SOURCE_SHA256,
-        source: "https://github.com/jo-inc/camofox-browser/blob/main/workers/crash-reporter/index.ts",
+        source: "https://github.com/batumilove/camofox-browser/blob/master/workers/crash-reporter/index.ts",
       }, { headers: cors });
     }
 
     // POST /report
     if (url.pathname === "/report" && request.method === "POST") {
-      const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-      if (!rateLimit(ip)) {
-        return Response.json({ error: "rate limited" }, { status: 429, headers: cors });
+      if (!env.REPORT_TOKEN || !env.REPORTS || !env.GH_REPO || !/^[\w.-]+\/[\w.-]+$/.test(env.GH_REPO)) {
+        return Response.json({ error: "relay unconfigured" }, { status: 503 });
       }
-
-      let payload: CrashReport | null;
+      if (request.headers.get("Authorization") !== "Bearer " + env.REPORT_TOKEN) {
+        return Response.json({ error: "unauthorized" }, { status: 401 });
+      }
       try {
-        payload = validatePayload(await request.json());
-      } catch {
-        return Response.json({ error: "invalid json" }, { status: 400, headers: cors });
-      }
-      if (!payload) {
-        return Response.json({ error: "invalid payload" }, { status: 400, headers: cors });
-      }
-
-      // Dedup: same signature within 1 hour -> skip (client already deduped, this is a safety net)
-      if (isDuplicate(payload.signature)) {
-        return Response.json({ status: "deduped" }, { headers: cors });
-      }
-
-      try {
-        // Get GitHub installation token
-        const token = await getInstallationToken(env);
-        if (!token) {
-          return Response.json({ error: "github auth failed" }, { status: 502, headers: cors });
-        }
-
-        const repo = env.GH_REPO || "jo-inc/camofox-browser";
-
-        // Check for existing issue with same signature
-        const existing = await findExistingIssue(token, repo, payload.signature);
-        if (existing) {
-          const comment = [
-            `**+1** -- ${new Date().toISOString()}`,
-            payload.version ? `Version: ${payload.version}` : null,
-          ].filter(Boolean).join("\n");
-          await commentOnIssue(token, repo, existing, comment);
-          return Response.json({ status: "commented", issue: existing }, { headers: cors });
-        }
-
-        // Create new issue
-        const issueUrl = await createIssue(token, repo, payload.title, payload.body, payload.labels);
-        if (!issueUrl) {
-          return Response.json({ error: "issue creation failed" }, { status: 502, headers: cors });
-        }
-
-        return Response.json({ status: "created", url: issueUrl }, { headers: cors });
-      } catch (e: unknown) {
-        const msg = e instanceof Error ? e.message : String(e);
-        return Response.json({ error: "internal", detail: msg }, { status: 500, headers: cors });
+        const report = await readReport(request);
+        if (!report) return Response.json({ error: "invalid report" }, { status: 400 });
+        const store = env.REPORTS.get(env.REPORTS.idFromName(env.GH_REPO));
+        return await store.fetch("https://relay.internal/report", { method: "POST", body: JSON.stringify(report) });
+      } catch (error) {
+        if (error instanceof RangeError) return Response.json({ error: "report too large" }, { status: 413 });
+        if (error instanceof SyntaxError) return Response.json({ error: "invalid json" }, { status: 400 });
+        return Response.json({ error: "relay unavailable" }, { status: 503 });
       }
     }
 
     return Response.json({ error: "not found" }, { status: 404, headers: cors });
   },
 };
+
+// One object per destination repository shares the delivery budget across isolates.
+// Storage contains only attempt times and successfully delivered signatures.
+export class ReportLedger {
+  private state: DurableObjectState;
+  private env: Env;
+  private pending = new Set<string>();
+
+  constructor(state: DurableObjectState, env: Env) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const report = validatePayload(await request.json());
+    if (!report) return Response.json({ error: "invalid report" }, { status: 400 });
+    const { signature } = report;
+    if (this.pending.has(signature)) return Response.json({ error: "delivery pending" }, { status: 503 });
+    this.pending.add(signature);
+    try {
+      const now = Date.now();
+      const decision = await this.state.storage.transaction(async tx => {
+        const last = await tx.get<number>("sent:" + signature);
+        if (last && now - last < HOUR_MS) return "deduped";
+        const attempts = (await tx.get<number[]>("attempts") || []).filter(at => now - at < HOUR_MS);
+        if (attempts.length >= 30) return "limited";
+        await tx.put("attempts", [...attempts, now]);
+        return "deliver";
+      });
+      if (decision === "deduped") return Response.json({ status: decision });
+      if (decision === "limited") return Response.json({ error: "rate limited" }, { status: 429 });
+
+      const response = await this.deliver(report);
+      await this.state.storage.transaction(async tx => {
+        await tx.put("sent:" + signature, Date.now());
+        if (await tx.getAlarm() === null) await tx.setAlarm(Date.now() + HOUR_MS);
+      });
+      return response;
+    } catch {
+      return Response.json({ error: "delivery unavailable" }, { status: 502 });
+    } finally {
+      this.pending.delete(signature);
+    }
+  }
+
+  async deliver(report: CrashReport): Promise<Response> {
+    const { signature, type, version } = report;
+    const token = await getInstallationToken(this.env);
+    if (!token) throw new Error();
+    const repo = this.env.GH_REPO;
+    const issue = await findExistingIssue(token, repo, signature);
+    const body = `- **Version:** ${version}\n- **Type:** ${type}\n- **Signature:** ${signature}`;
+    const delivered = issue
+      ? await commentOnIssue(token, repo, issue, body)
+      : await createIssue(token, repo, `[${signature}] ${type}`, body, ["auto-report"]);
+    if (!delivered) throw new Error();
+    return Response.json(issue ? { status: "commented", issue } : { status: "created", url: delivered });
+  }
+
+  async alarm(): Promise<void> {
+    await this.state.storage.transaction(async tx => {
+      const now = Date.now();
+      const entries = await tx.list<number>({ prefix: "sent:" });
+      let next = Infinity;
+      for (const [key, at] of entries) {
+        if (at + HOUR_MS <= now) await tx.delete(key);
+        else next = Math.min(next, at + HOUR_MS);
+      }
+      if (Number.isFinite(next)) await tx.setAlarm(next);
+    });
+  }
+}

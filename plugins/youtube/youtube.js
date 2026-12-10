@@ -53,7 +53,12 @@ function normalizeYoutubeUrl(rawUrl) {
     throw new Error('Only YouTube URLs are allowed');
   }
 
-  return parsed.toString();
+  if (parsed.username || parsed.password || parsed.port) throw new Error('Invalid YouTube URL');
+  const id = isShortHost ? parsed.pathname.slice(1)
+    : parsed.pathname === '/watch' ? parsed.searchParams.get('v')
+    : parsed.pathname.match(/^\/(?:embed|shorts)\/([\w-]{11})$/)?.[1];
+  if (!id || !/^[\w-]{11}$/.test(id)) throw new Error('Invalid YouTube video ID');
+  return 'https://www.youtube.com/watch?v=' + id;
 }
 
 function normalizeLanguage(rawLang) {
@@ -298,4 +303,4 @@ function formatVttTs(ts) {
   return ts;
 }
 
-export { detectYtDlp, hasYtDlp, ensureYtDlp, ytDlpTranscript, parseJson3, parseVtt, parseXml };
+export { normalizeYoutubeUrl, detectYtDlp, hasYtDlp, ensureYtDlp, ytDlpTranscript, parseJson3, parseVtt, parseXml };

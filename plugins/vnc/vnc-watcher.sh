@@ -19,7 +19,9 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 VNC_PORT="${VNC_PORT:-5900}"
 NOVNC_PORT="${NOVNC_PORT:-6080}"
 VNC_RESOLUTION="${VNC_RESOLUTION:-1920x1080x24}"
-VNC_STATUS_FILE="${VNC_STATUS_FILE:-}"
+VNC_STATUS_FILE="${VNC_STATUS_FILE:?watcher status file required}"
+WATCHER_DIR=$(dirname "$VNC_STATUS_FILE")
+umask 077
 
 log() { printf '[vnc-watcher] %s\n' "$*" >&2; }
 clear_status() { [ -z "$VNC_STATUS_FILE" ] || rm -f "$VNC_STATUS_FILE"; }
@@ -37,9 +39,8 @@ SERVER_PID="$PPID"
 # Prepare password file if requested
 PASSFILE=""
 if [ -n "${VNC_PASSWORD:-}" ]; then
-  mkdir -p /tmp/.vnc
-  x11vnc -storepasswd "$VNC_PASSWORD" /tmp/.vnc/passwd >/dev/null 2>&1
-  PASSFILE="/tmp/.vnc/passwd"
+  x11vnc -storepasswd "$VNC_PASSWORD" "$WATCHER_DIR/passwd" >/dev/null 2>&1
+  PASSFILE="$WATCHER_DIR/passwd"
   log "x11vnc: password protected"
 else
   log "x11vnc: NO password (bind $NOVNC_PORT to 127.0.0.1 on host + SSH tunnel)"
@@ -53,7 +54,7 @@ if [ ! -d "$NOVNC_DIR" ]; then
 fi
 VNC_BIND="${VNC_BIND:-127.0.0.1}"
 log "Starting noVNC (websockify) on $VNC_BIND:$NOVNC_PORT -> 127.0.0.1:$VNC_PORT"
-websockify --web "$NOVNC_DIR" "$VNC_BIND:$NOVNC_PORT" "127.0.0.1:$VNC_PORT" >/tmp/camofox-novnc.log 2>&1 &
+websockify --web "$NOVNC_DIR" "$VNC_BIND:$NOVNC_PORT" "127.0.0.1:$VNC_PORT" >"$WATCHER_DIR/novnc.log" 2>&1 &
 
 log "VNC watcher started -- will attach x11vnc when Camoufox's Xvfb appears"
 
@@ -92,16 +93,16 @@ while true; do
     CURRENT_DISPLAY="$FOUND"
     log "Attaching x11vnc to DISPLAY=$CURRENT_DISPLAY"
 
-    X11VNC_ARGS="-display $CURRENT_DISPLAY -forever -shared -localhost -rfbport $VNC_PORT -noxdamage -quiet -bg -o /tmp/camofox-x11vnc.log"
+    X11VNC_ARGS="-display $CURRENT_DISPLAY -forever -shared -localhost -rfbport $VNC_PORT -noxdamage -quiet -bg"
     [ "${VIEW_ONLY:-0}" = "1" ] && X11VNC_ARGS="$X11VNC_ARGS -viewonly"
     if [ -n "$PASSFILE" ]; then
-      X11VNC_ARGS="$X11VNC_ARGS -rfbauth $PASSFILE"
+      set -- -rfbauth "$PASSFILE"
     else
-      X11VNC_ARGS="$X11VNC_ARGS -nopw"
+      set -- -nopw
     fi
 
     # shellcheck disable=SC2086
-    if ! x11vnc $X11VNC_ARGS; then
+    if ! x11vnc $X11VNC_ARGS -o "$WATCHER_DIR/x11vnc.log" "$@"; then
       log "x11vnc failed to start on DISPLAY=$CURRENT_DISPLAY; will retry"
       CURRENT_DISPLAY=""
       sleep 2

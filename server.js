@@ -8,11 +8,13 @@ import os from 'os';
 import { expandMacro } from './lib/macros.js';
 import { getSearchFallbacks } from './lib/search-fallbacks.js';
 import { hasGoogleOrganicResults } from './lib/google-serp.js';
+import { createActionLimiter } from './lib/action-limiter.js';
+import { createOriginPolicy, installOriginPolicy } from './lib/egress.js';
 import { loadConfig } from './lib/config.js';
 import { normalizePlaywrightProxy, createProxyPool, buildProxyUrl } from './lib/proxy.js';
 import { createFlyHelpers } from './lib/fly.js';
 import { createPluginEvents, loadPlugins, typeEventPayload } from './lib/plugins.js';
-import { requireAuth, accessKeyMiddleware, timingSafeCompare as _timingSafeCompare, isLoopbackAddress as _isLoopbackAddress } from './lib/auth.js';
+import { requireAuth, accessKeyMiddleware, bindRequestOwner, checkPathOwner, timingSafeCompare as _timingSafeCompare, isLoopbackAddress as _isLoopbackAddress } from './lib/auth.js';
 import { windowSnapshot } from './lib/snapshot.js';
 import { extractPageStructure, attachStructureRefs } from './lib/page-structure.js';
 import {
@@ -35,13 +37,13 @@ import {
   startMemoryReporter, stopMemoryReporter,
 } from './lib/metrics.js';
 import { actionFromReq, classifyError } from './lib/request-utils.js';
-import { cleanupOrphanedTempFiles, cleanupStaleFirefoxProfiles, removeXvfbDisplayFiles } from './lib/tmp-cleanup.js';
+import { removeXvfbDisplayFiles } from './lib/tmp-cleanup.js';
 import { coalesceInflight } from './lib/inflight.js';
 import { INTERACTIVE_ROLES } from './lib/interactive-roles.js';
 import { selectOption } from './lib/select-option.js';
 import { visibleSelectorCandidate } from './lib/visible-selector.js';
 import { normalizeBrowserKey } from './lib/browser-key.js';
-import { createPageWithSessionRecovery } from './lib/new-page-recovery.js';
+import { closeRetrySession, createPageWithSessionRecovery } from './lib/new-page-recovery.js';
 import { resolveUploadPaths } from './lib/upload-paths.js';
 import { acquirePageLease, hasActivePageLeases, isPageLeased, releasePageLease, setLeasedPage } from './lib/page-lease.js';
 import { createReporter, createTabHealthTracker, collectResourceSnapshot, classifyProxyError, browserProcessTreeRssMb, browserProcessNameRssMb } from './lib/reporter.js';
@@ -50,7 +52,6 @@ import { initSentry, captureException as sentryCaptureException, setupExpressErr
 import { prepareExternalCamoufoxExecutable } from './lib/camoufox-executable.js';
 import { createVirtualDisplayRegistry } from './lib/plugin-capabilities.js';
 import {
-  profilePathsFromProcessSnapshot,
   refreshOwnedProcessSnapshot,
   signalOwnedProcess,
   snapshotOwnedBrowserProcesses,
@@ -66,13 +67,14 @@ import { BrowserStopCoordinator } from './lib/browser-stop-coordinator.js';
 import { nextBrowserStopReason, shouldSuppressBrowserWarmRetry } from './lib/browser-warm-retry.js';
 import { runBoundedShutdownPhases } from './lib/shutdown-budget.js';
 import {
-  safePageUrl, urlDomain, hashIdentifier,
+  safePageUrl, urlDomain,
   isDeadContextError, isPageCrashedError, isTimeoutError,
   isTabLockQueueTimeout, isTabDestroyedError,
   browserErrorStatus, browserErrorCode, browserErrorRecovery, isRetryableBrowserError,
 } from './lib/browser-errors.js';
 
 const CONFIG = loadConfig();
+const allowsOrigin = createOriginPolicy(CONFIG.allowedOrigins, Boolean(CONFIG.tenantId));
 
 // --- Crash reporter (opt-in, anonymized GitHub issues) ---
 import { readFileSync } from 'fs';
@@ -127,11 +129,19 @@ const {
 
 // --- Structured logging ---
 function log(level, msg, fields = {}) {
+  // Keep diagnostics structured. Free-form errors, URLs, paths and page/tenant values can contain secrets.
+  const safe = {};
+  for (const [key, value] of Object.entries(fields)) {
+    if (key === 'reqId' && /^[0-9a-f]{8}$/.test(value)) safe.reqId = value;
+    if (key === 'method' && ['GET', 'POST', 'DELETE', 'PUT', 'HEAD'].includes(value)) safe.method = value;
+    if (/^(?:ms|elapsed|bytes|status|count|pid|heapUsedMb|rssMb|sessions|tabs|port|active|queued|toolCalls)$/.test(key)
+        && typeof value === 'number' && Number.isFinite(value)) safe[key] = value;
+  }
   const entry = {
     ts: new Date().toISOString(),
     level,
     msg,
-    ...fields,
+    ...safe,
   };
   const line = JSON.stringify(entry);
   if (level === 'error') {
@@ -163,13 +173,15 @@ const tabAdmission = new TabAdmissionController({
 });
 
 const app = express();
+app.use(accessKeyMiddleware(CONFIG));
 const globalJsonParser = express.json({ limit: '100kb' });
+const evaluateJsonParser = express.json({ limit: CONFIG.evaluateMaxBodySize });
 app.use((req, res, next) => {
-  if (req.method === 'POST' && /^\/tabs\/[^/]+\/evaluate$/.test(req.path)) {
-    return next();
-  }
-  return globalJsonParser(req, res, next);
+  const parser = req.method === 'POST' && /^\/tabs\/[^/]+\/evaluate\/?$/i.test(req.path) ? evaluateJsonParser : globalJsonParser;
+  return parser(req, res, next);
 });
+app.use(bindRequestOwner);
+app.param('userId', checkPathOwner);
 
 // Request logging + metrics middleware
 app.use((req, res, next) => {
@@ -177,21 +189,20 @@ app.use((req, res, next) => {
   req.reqId = reqId;
   req.startTime = Date.now();
 
-  const userId = req.body?.userId || req.query?.userId || '-';
   if (req.path !== '/health') {
-    log('info', 'req', { reqId, method: req.method, path: req.path, userId });
+    log('info', 'req', { reqId, method: req.method });
   }
 
-  const action = actionFromReq(req);
-  reporter.trackRoute(`${req.method} ${req.route?.path || '[unmatched]'}`);
-  const done = requestDuration.startTimer({ action });
+  const done = requestDuration.startTimer();
 
   const origEnd = res.end.bind(res);
   res.end = function (...args) {
+    const action = req.route ? actionFromReq(req) : 'unmatched';
+    reporter.trackRoute(`${req.method} ${req.route?.path || '[unmatched]'}`);
     const ms = Date.now() - req.startTime;
     const isErrorStatus = res.statusCode >= 400;
     requestsTotal.labels(action, isErrorStatus ? 'error' : 'success').inc();
-    done();
+    done({ action });
 
     if (req.path !== '/health') {
       log('info', 'res', { reqId, status: res.statusCode, ms });
@@ -209,12 +220,6 @@ const FLY_MACHINE_ID = fly.machineId;
 
 // Route tab requests to the owning machine via fly-replay header.
 app.use('/tabs/:tabId', fly.replayMiddleware(log));
-
-// Access-key middleware: gates every route when CAMOFOX_ACCESS_KEY is set.
-// Exempts /health (Docker healthcheck) and routes that have their own
-// dedicated keys (cookie import -> CAMOFOX_API_KEY, /stop -> CAMOFOX_ADMIN_KEY)
-// so each key gates a distinct surface. When unset, behavior is unchanged.
-app.use(accessKeyMiddleware(CONFIG));
 
 const ALLOWED_URL_SCHEMES = ['http:', 'https:'];
 
@@ -332,13 +337,10 @@ function sendError(res, err, extraFields = {}) {
   if (err instanceof StaleRefsError) body.ref = err.ref;
   if (status >= 500 && !err.statusCode && !recovery) {
     const req = res.req;
-    const userId = req?.query?.userId || req?.body?.userId;
     sentryCaptureException(err, {
-      path: req?.originalUrl,
       route: req?.route?.path,
       method: req?.method,
       action: req ? actionFromReq(req) : undefined,
-      userIdHash: hashIdentifier(userId),
       reqId: req?.reqId,
     });
   }
@@ -351,6 +353,7 @@ function validateUrl(url) {
     if (!ALLOWED_URL_SCHEMES.includes(parsed.protocol)) {
       return `Blocked URL scheme: ${parsed.protocol} (only http/https allowed)`;
     }
+    if (allowsOrigin && !allowsOrigin(parsed.href)) return 'Destination outside configured origins';
     return null;
   } catch {
     return `Invalid URL: ${url}`;
@@ -644,38 +647,19 @@ function navigationRequestTimeoutMs() {
   return Math.max(requestTimeoutMs(), NAVIGATE_TIMEOUT_MS + 5000);
 }
 
-const userConcurrency = new Map();
+const runAction = createActionLimiter({ perUser: MAX_CONCURRENT_PER_USER });
 
-async function withUserLimit(userId, operation) {
-  const key = normalizeUserId(userId);
-  let state = userConcurrency.get(key);
-  if (!state) {
-    state = { active: 0, queue: [] };
-    userConcurrency.set(key, state);
-  }
-  if (state.active >= MAX_CONCURRENT_PER_USER) {
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('User concurrency limit reached, try again')), 30000);
-      state.queue.push(() => { clearTimeout(timer); resolve(); });
-    });
-  }
-  state.active++;
-  healthState.activeOps++;
-  try {
-    const result = await operation();
-    healthState.lastSuccessfulNav = Date.now();
-    return result;
-  } finally {
-    healthState.activeOps--;
-    state.active--;
-    if (state.queue.length > 0) {
-      const next = state.queue.shift();
-      next();
+function withUserLimit(userId, operation, response) {
+  return runAction(userId, async () => {
+    healthState.activeOps++;
+    try {
+      const result = await operation();
+      healthState.lastSuccessfulNav = Date.now();
+      return result;
+    } finally {
+      healthState.activeOps--;
     }
-    if (state.active === 0 && state.queue.length === 0) {
-      userConcurrency.delete(key);
-    }
-  }
+  }, response);
 }
 
 async function safePageClose(page) {
@@ -1148,14 +1132,6 @@ async function _closeBrowserFullyImpl(reason) {
   await _forceKillProcessTree(browserIdentity, reason);
   await _forceKillBrowserProcesses(reason, ownedBrowserProcesses);
 
-  // Clean up stale Firefox temp profiles (enable_cache: true accumulates data)
-  try {
-    const cleaned = cleanupStaleFirefoxProfiles();
-    if (cleaned.removed > 0) {
-      log('info', 'cleaned stale firefox profiles after browser close', cleaned);
-    }
-  } catch { /* best effort */ }
-
   // Reset native memory baseline so next browser measures from fresh
   reporter.resetNativeMemBaseline();
   _nativeMemBaseline = null;
@@ -1456,6 +1432,10 @@ function normalizeUserId(userId) {
 }
 
 const sessionCreations = new Map();
+const resettingUsers = new Set();
+function assertSessionAvailable(key) {
+  if (resettingUsers.has(key)) throw Object.assign(new Error('Session reset in progress'), { statusCode: 409 });
+}
 
 function clearSessionLocks(session) {
   if (!session?.tabGroups) return;
@@ -1469,6 +1449,14 @@ function clearSessionLocks(session) {
     }
   }
   refreshTabLockQueueDepth();
+}
+
+function sweepTraces() {
+  return sweepOldTraces({
+    baseDir: CONFIG.tracesDir,
+    ttlMs: CONFIG.tracesTtlHours * 3600 * 1000,
+    maxBytesPerFile: CONFIG.tracesMaxBytes,
+  });
 }
 
 async function closeSession(userId, session, {
@@ -1506,6 +1494,8 @@ async function closeSession(userId, session, {
       if (session.tracePath) {
         try {
           await session.context.tracing.stop({ path: session.tracePath });
+          await fs.promises.chmod(session.tracePath, 0o600);
+          sweepTraces();
           log('info', 'tracing saved', { userId: key, path: session.tracePath });
         } catch (err) {
           log('warn', 'tracing.stop failed', { userId: key, error: err.message });
@@ -1545,6 +1535,7 @@ async function closeAllSessions(reason, { clearDownloads = true, clearLocks = tr
 async function getSession(userId, { trace = false } = {}) {
   assertBrowserLaunchAllowed();
   const key = normalizeUserId(userId);
+  assertSessionAvailable(key);
   let session = sessions.get(key);
   
   // Check if existing session's context is still alive
@@ -1570,6 +1561,7 @@ async function getSession(userId, { trace = false } = {}) {
   
   if (!session) {
     session = await coalesceInflight(sessionCreations, key, async () => {
+      assertSessionAvailable(key);
       // Count closing sessions until their contexts are actually gone; allowing
       // a same-key replacement to subtract one here can exceed the resource cap.
       const activeSessions = sessions.size;
@@ -1601,6 +1593,8 @@ async function getSession(userId, { trace = false } = {}) {
       const b = await ensureBrowser();
       const creationGeneration = browserLaunchGeneration;
       const contextOptions = {
+        ...(allowsOrigin && { serviceWorkers: 'block' }),
+        acceptDownloads: CONFIG.captureDownloads && !CONFIG.tenantId,
         viewport: null,
         permissions: ['geolocation'],
       };
@@ -1626,7 +1620,9 @@ async function getSession(userId, { trace = false } = {}) {
       let createdHookStarted = false;
       try {
         context = await b.newContext(contextOptions);
+        await installOriginPolicy(context, allowsOrigin);
         const assertSessionCreationCurrent = () => {
+          assertSessionAvailable(key);
           if (
             browserStopCoordinator.isStopping()
             || creationGeneration !== browserLaunchGeneration
@@ -1768,12 +1764,10 @@ function handleRouteError(err, req, res, extraFields = {}) {
   const pageUrl = safePageUrl(foundForContext?.tabState?.page);
   const sentryContext = {
     route: req.route?.path,
-    path: req.originalUrl,
     method: req.method,
     action,
     reqId: req.reqId,
     tabId,
-    userIdHash: hashIdentifier(userId),
     urlDomain: urlDomain(pageUrl),
     browserHealth: {
       sessions: sessions.size,
@@ -2933,6 +2927,7 @@ async function refreshTabRefs(tabState, options = {}) {
  * @openapi
  * /health:
  *   get:
+ *     security: []
  *     tags: [System]
  *     summary: Health check
  *     description: Detailed health with tab/session counts and failure tracking.
@@ -3045,6 +3040,8 @@ app.get('/metrics', async (_req, res) => {
  * @openapi
  * /pressure/cleanup:
  *   post:
+ *     security:
+ *       - AdminKeyAuth: []
  *     tags: [System]
  *     summary: Proactive memory-pressure cleanup
  *     description: |
@@ -3113,6 +3110,7 @@ app.get('/metrics', async (_req, res) => {
  *                   type: object
  */
 app.post('/pressure/cleanup', async (req, res) => {
+  if (!CONFIG.adminKey || !timingSafeCompare(req.headers['x-admin-key'], CONFIG.adminKey)) return res.status(403).json({ error: 'Forbidden' });
   try {
     const result = await camofoxPressureCleanup(req.body || {});
     log('info', 'pressure cleanup', {
@@ -3307,10 +3305,7 @@ app.post('/tabs', async (req, res) => {
               releaseTabReservation();
               releaseTabReservation = null;
               const key = normalizeUserId(userId);
-              const oldSession = sessions.get(key);
-              if (oldSession) {
-                await closeSession(key, oldSession, { reason: 'proxy_retry_rotate', clearDownloads: true, clearLocks: true });
-              }
+              await closeRetrySession(sessions, key, session, closeSession);
               assertAdmissionCurrent(admissionSignal);
               session = await getSession(userId, { trace: !!trace });
               assertAdmissionCurrent(admissionSignal);
@@ -3844,7 +3839,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
           ...searchFallback,
         };
       }, navigationRequestTimeoutMs());
-    })(), navigationRequestTimeoutMs(), 'navigate'));
+    })(), navigationRequestTimeoutMs(), 'navigate'), res);
     
     log('info', 'navigated', { reqId: req.reqId, tabId, url: result.url });
     pluginEvents.emit('tab:navigated', { userId: req.body.userId, tabId, url: result.url, prevUrl: null });
@@ -4076,7 +4071,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
       }
 
       return response;
-    })(), requestTimeoutMs(), 'snapshot'));
+    })(), requestTimeoutMs(), 'snapshot'), res);
 
     pluginEvents.emit('tab:snapshot', { userId: req.query.userId, tabId: req.params.tabId, snapshot: result.snapshot });
     log('info', 'snapshot', { reqId: req.reqId, tabId: req.params.tabId, url: result.url, snapshotLen: result.snapshot?.length, refsCount: result.refsCount, hasScreenshot: !!result.screenshot, truncated: result.truncated });
@@ -4389,7 +4384,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
       const newUrl = tabState.page.url();
       tabState.visitedUrls.add(newUrl);
       return { ok: true, url: newUrl, refsAvailable: tabState.refs.size > 0 };
-    }, HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, tabId, 'operation_timeout', userId)));
+    }, HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, tabId, 'operation_timeout', userId)), res);
     
     log('info', 'clicked', { reqId: req.reqId, tabId, url: result.url });
     pluginEvents.emit('tab:click', { userId: req.body.userId, tabId, ref: req.body.ref, selector: req.body.selector });
@@ -4506,11 +4501,14 @@ app.post('/tabs/:tabId/upload', async (req, res) => {
     if (!userId) return res.status(400).json({ error: 'userId required' });
     if (!filePath) return res.status(400).json({ error: 'path required (container-side file path)' });
 
-    const paths = await resolveUploadPaths({ uploadsDir: CONFIG.uploadsDir, filePaths: Array.isArray(filePath) ? filePath : [filePath] });
-
     const session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, tabId);
     if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
+    const paths = await resolveUploadPaths({
+      uploadsDir: CONFIG.uploadsDir,
+      tenantId: req.tenantId,
+      filePaths: Array.isArray(filePath) ? filePath : [filePath],
+    });
     session.lastAccess = Date.now();
     const { tabState } = found;
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
@@ -4629,7 +4627,7 @@ app.post('/tabs/:tabId/upload', async (req, res) => {
       } catch (e) { tabState.refs = new Map(); }
 
       return { ok: true, attached: paths, via: attachedVia, refsAvailable: tabState.refs.size > 0 };
-    }));
+    }), res);
 
     log('info', 'uploaded', { reqId: req.reqId, tabId, attached: paths, via: result.via });
     pluginEvents.emit('tab:upload', { userId, tabId, paths });
@@ -5462,7 +5460,7 @@ app.get('/tabs/:tabId/downloads', async (req, res) => {
     const { tabState } = found;
     tabState.toolCalls++;
 
-    const downloads = await getDownloadsList(tabState, { includeData, maxBytes });
+    const downloads = await withUserLimit(userId, () => getDownloadsList(tabState, { includeData, maxBytes }), res);
 
     if (consume) {
       await clearTabDownloads(tabState);
@@ -5472,7 +5470,7 @@ app.get('/tabs/:tabId/downloads', async (req, res) => {
   } catch (err) {
     failuresTotal.labels(classifyError(err), 'downloads').inc();
     log('error', 'downloads failed', { reqId: req.reqId, error: err.message });
-    res.status(500).json({ error: safeError(err) });
+    sendError(res, err);
   }
 });
 
@@ -5538,13 +5536,13 @@ app.get('/tabs/:tabId/images', async (req, res) => {
     const { tabState } = found;
     tabState.toolCalls++;
 
-    const images = await extractPageImages(tabState.page, { includeData, maxBytes, limit });
+    const images = await withUserLimit(userId, () => extractPageImages(tabState.page, { includeData, maxBytes, limit }), res);
 
     res.json({ tabId: req.params.tabId, images });
   } catch (err) {
     failuresTotal.labels(classifyError(err), 'images').inc();
     log('error', 'images failed', { reqId: req.reqId, error: err.message });
-    res.status(500).json({ error: safeError(err) });
+    sendError(res, err);
   }
 });
 
@@ -5765,7 +5763,7 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
       () => tabState.page.evaluate(expression),
       requestTimeoutMs(),
       () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId),
-    ));
+    ), res);
     pluginEvents.emit('tab:evaluated', { userId, tabId: req.params.tabId, result });
     log('info', 'evaluate', { reqId: req.reqId, tabId: req.params.tabId, userId, resultType: typeof result });
     res.json({ ok: true, result });
@@ -6721,23 +6719,20 @@ app.post('/tabs/open', async (req, res) => {
             // Rotate only the session that owns this request's failed leased
             // page. A newer map entry (another request's replacement session)
             // must never be closed here.
-            const oldSession = sessions.get(key) === session ? session : null;
             // The unpublished page and its lease die with the rotated session;
             // release the original reservation before rotating so a fresh
             // reservation against the replacement session is not rejected.
             if (releaseTabReservation) releaseTabReservation();
             releaseTabReservation = null;
-            if (oldSession) {
-              try {
-                await closeSession(key, oldSession, { reason: 'proxy_retry_rotate', clearDownloads: true, clearLocks: true });
-              } catch (closeErr) {
-                // closeSession can reject while leaving a live context: fall
-                // back to closing the unpublished leased page directly.
-                await closeLeasedPage(session, page, pageLease).catch(() => {});
-                pageLease = null;
-                leaseSession = null;
-                throw closeErr;
+            try {
+              if (!await closeRetrySession(sessions, key, session, closeSession)) {
+                await closeLeasedPage(session, page, pageLease);
               }
+            } catch (closeErr) {
+              await closeLeasedPage(session, page, pageLease).catch(() => {});
+              pageLease = null;
+              leaseSession = null;
+              throw closeErr;
             }
             pageLease = null;
             leaseSession = null;
@@ -6862,7 +6857,7 @@ app.post('/start', async (req, res) => {
  *     summary: Stop browser
  *     description: Stops the browser and closes all sessions. Requires x-admin-key header.
  *     security:
- *       - BearerAuth: []
+ *       - AdminKeyAuth: []
  *     responses:
  *       200:
  *         description: Browser stopped.
@@ -7531,7 +7526,7 @@ async function gracefulShutdown(signal) {
 
   await browserStopCoordinator.run(async () => {
     await closeAllSessions(`shutdown:${signal}`, {
-      clearDownloads: false,
+      clearDownloads: true,
       clearLocks: false,
     });
     await closeBrowserFully(`shutdown:${signal}`);
@@ -7553,7 +7548,7 @@ pluginEvents.emit('server:starting', { port: PORT });
 
 // Load plugins before starting the server
 const pluginCtx = {
-  sessions,
+  sessions, sessionCreations, resettingUsers,
   config: CONFIG,
   log,
   events: pluginEvents,
@@ -7586,7 +7581,7 @@ mountDocs(app);
 // --- Sentry Express error handler (after all routes, before app.listen) ---
 setupSentryErrorHandler(app);
 
-const server = app.listen(PORT, CONFIG.bindHost || undefined, async () => {
+const server = app.listen(PORT, CONFIG.bindHost, async () => {
   startMemoryReporter();
   refreshActiveTabsGauge();
   refreshTabLockQueueDepth();
@@ -7598,38 +7593,8 @@ const server = app.listen(PORT, CONFIG.bindHost || undefined, async () => {
   } else {
     log('info', 'server started', { port: PORT, host: bindHost, pid: process.pid, nodeVersion: process.version });
   }
-  const tmpCleanup = cleanupOrphanedTempFiles({ tmpDir: os.tmpdir() });
-  if (tmpCleanup.removed > 0) {
-    log('info', 'cleaned up orphaned camoufox temp files', tmpCleanup);
-  }
-  const profileCleanup = cleanupStaleFirefoxProfiles();
-  if (profileCleanup.removed > 0) {
-    log('info', 'cleaned up stale firefox profiles on startup', profileCleanup);
-  }
-
-  // Periodic cleanup is liveness-aware: a running browser's profile can look
-  // stale by mtime while its storage is still in use.
-  setInterval(() => {
-    try {
-      const profiles = browser ? profilePathsFromProcessSnapshot(snapshotOwnedBrowserProcesses(process.pid)) : [];
-      if (browser && profiles.size === 0) {
-        log('warn', 'skipped periodic firefox profile cleanup: live profile path unavailable');
-        return;
-      }
-      const cleaned = cleanupStaleFirefoxProfiles({ protectedPaths: profiles });
-      if (cleaned.removed > 0) {
-        log('info', 'periodic firefox profile cleanup', cleaned);
-      }
-    } catch { /* best effort */ }
-  }, 10 * 60 * 1000).unref();
-  const traceSweep = sweepOldTraces({
-    baseDir: CONFIG.tracesDir,
-    ttlMs: CONFIG.tracesTtlHours * 3600 * 1000,
-    maxBytesPerFile: CONFIG.tracesMaxBytes,
-  });
-  if (traceSweep.removedTtl > 0 || traceSweep.removedOversized > 0) {
-    log('info', 'swept old traces', traceSweep);
-  }
+  sweepTraces();
+  setInterval(sweepTraces, 10 * 60 * 1000).unref();
   // Pre-warm browser so first request doesn't eat a 6-7s cold start
   try {
     const start = Date.now();

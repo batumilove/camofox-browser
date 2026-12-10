@@ -24,7 +24,8 @@
 
 import fs from 'fs';
 import path from 'path';
-import { execSync } from './exec.js';
+import { execSync, execFileSync } from './exec.js';
+import { isPluginName, readPluginConfig } from '../lib/plugins.js';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -35,11 +36,8 @@ const CONFIG_PATH = path.join(ROOT, 'camofox.config.json');
 // -- Config helpers ----------------------------------------------------------
 
 function readConfig() {
-  try {
-    return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
-  } catch {
-    return { id: 'camofox-browser', name: 'Camofox Browser', version: '0.0.0', plugins: [] };
-  }
+  readPluginConfig(CONFIG_PATH);
+  return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
 }
 
 function writeConfig(config) {
@@ -142,6 +140,7 @@ function isPluginDir(dir) {
 }
 
 function installFromLocal(srcDir, name) {
+  if (!isPluginName(name)) fatal('Invalid plugin name');
   const destDir = path.join(PLUGINS_DIR, name);
   if (fs.existsSync(destDir)) {
     fatal(`Plugin "${name}" already exists. Remove it first: node scripts/plugin.js remove ${name}`);
@@ -151,12 +150,10 @@ function installFromLocal(srcDir, name) {
 }
 
 function installFromGit(url, name) {
-  const tmpDir = path.join(ROOT, '.tmp-plugin-clone');
+  const tmpDir = fs.mkdtempSync(path.join(ROOT, '.tmp-plugin-clone-'));
   try {
-    if (fs.existsSync(tmpDir)) fs.rmSync(tmpDir, { recursive: true });
-
     console.log(`Cloning ${url}...`);
-    execSync(`git clone --depth 1 ${url} ${tmpDir}`, { stdio: 'pipe' });
+    execFileSync('git', ['clone', '--depth', '1', '--', url, tmpDir], { stdio: 'pipe' });
 
     // Case 1: Root is a plugin (has index.js with register)
     if (isPluginDir(tmpDir)) {
@@ -210,6 +207,8 @@ function installPluginDeps(name) {
 // -- Remove ------------------------------------------------------------------
 
 function removePlugin(name) {
+  if (!isPluginName(name)) fatal('Invalid plugin name');
+  readPluginConfig(CONFIG_PATH);
   const pluginDir = path.join(PLUGINS_DIR, name);
   if (!fs.existsSync(pluginDir)) {
     fatal(`Plugin "${name}" not found in plugins/`);
@@ -243,7 +242,7 @@ function listPlugins() {
 
   console.log('Installed plugins:\n');
   for (const name of plugins.sort()) {
-    const enabled = configPlugins.size === 0 || configPlugins.has(name);
+    const enabled = configPlugins.has(name);
     const status = enabled ? '[ok]' : 'o';
     const hasTest = fs.existsSync(path.join(PLUGINS_DIR, name, `${name}.test.js`))
       || fs.readdirSync(path.join(PLUGINS_DIR, name)).some(f => f.endsWith('.test.js'));
@@ -263,7 +262,7 @@ function listPlugins() {
   if (configPlugins.size > 0) {
     console.log(`\n${configPlugins.size} plugin(s) enabled in camofox.config.json`);
   } else {
-    console.log('\nNo plugins[] in config -- all plugins are loaded');
+    console.log('\nNo plugins enabled in configuration');
   }
 }
 
@@ -298,14 +297,15 @@ switch (action) {
     const source = args[0];
     if (!source) fatal('Usage: plugin install <git-url|local-path>');
 
+    readPluginConfig(CONFIG_PATH);
     const parsed = parseSource(source);
     const installed = parsed.type === 'git'
       ? installFromGit(parsed.url, parsed.name)
       : installFromLocal(parsed.path, parsed.name);
 
     for (const name of installed) {
-      addToConfig(name);
       installPluginDeps(name);
+      addToConfig(name);
     }
 
     console.log(`\n[ok] Installed: ${installed.join(', ')}`);

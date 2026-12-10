@@ -49,6 +49,7 @@ import { requireAuth } from '../../lib/auth.js';
 
 export async function register(app, ctx, pluginConfig = {}) {
   const { events, config, log, sessions, VirtualDisplay, safeError } = ctx;
+  if (config.tenantId) throw new Error('VNC requires a dedicated local operator instance');
   const settings = ctx.plugin?.settings || pluginConfig;
 
   // Resolve all config (env vars + plugin settings) via the launcher module

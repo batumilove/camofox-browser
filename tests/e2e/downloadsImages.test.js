@@ -25,7 +25,7 @@ describe('Downloads and Images', () => {
       expect(result.images.length).toBeGreaterThan(0);
 
       const first = result.images[0];
-      expect(first.src).toMatch(/^data:image\/png;base64,/);
+      expect(first.src).toBe('data:');
       expect(first.alt).toBe('Sample');
       expect(first.dataUrl).toMatch(/^data:image\/png;base64,/);
       expect(first.bytes).toBeGreaterThan(0);

@@ -205,7 +205,8 @@ Element refs are unambiguous and preferred over CSS selectors — a selector tha
 | Var | Default | Purpose |
 |-----|---------|---------|
 | `CAMOFOX_BASE_URL` | `http://localhost:9377` | REST server URL |
-| `CAMOFOX_USER_ID` | `mcp-<random>` | Session isolation (one MCP server = one camofox session) |
+| `CAMOFOX_TENANT_ID` | unset | Set to the owner bound to the remote credential. Dedicate the adapter to callers authorized for this owner. |
+| `CAMOFOX_USER_ID` | Configured tenant or `mcp-<random>` | Explicit profile selection. A scoped server requires its configured tenant. |
 | `CAMOFOX_SESSION_KEY` | `default` | Tab partition within the user |
 | `CAMOFOX_ACCESS_KEY` | _(unset)_ | Global bearer token gating the REST server (superkey). If set, forwarded as `Authorization: Bearer <key>` on **every** tool call automatically — must match the REST server's own `CAMOFOX_ACCESS_KEY`. Without this, a globally-authenticated REST server rejects all tool calls except cookie import. |
 | `CAMOFOX_API_KEY` | _(unset)_ | Self-chosen secret gating cookie import. Optional on localhost; required on remote/production and must match the REST server's `CAMOFOX_API_KEY`. Only affects `camofox_import_cookies`. |

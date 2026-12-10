@@ -4,10 +4,10 @@ Saves and restores per-user browser storage state (cookies + localStorage, with 
 
 ## How It Works
 
-- `session:creating` hook → loads saved `storage_state.json` into `contextOptions.storageState`
-- `session:created` hook → imports bootstrap cookies if no persisted state exists
+- `session:creating` hook → loads saved `storage-state.json` into `contextOptions.storageState`
+- `session:created` tracks the new context for checkpoints. Fresh profiles start empty.
 - `session:cookies:import` / `session:destroyed` / `server:shutdown` → checkpoints state to disk
-- `DELETE /sessions/:userId/storage_state` → closes the live context without checkpointing and removes persisted state
+- `DELETE /sessions/:userId/storage_state` → waits for creation, closes the live context without checkpointing, and erases its profile and traces
 
 All hooks are async and awaited via `emitAsync()` — storage state is guaranteed loaded before the context is created.
 
@@ -22,7 +22,7 @@ All hooks are async and awaited via `emitAsync()` — storage state is guarantee
 ```
 ~/.camofox/profiles/
 └── <sha256(userId)>/
-    └── storage_state.json
+    └── storage-state.json
 ```
 
 ## Configuration

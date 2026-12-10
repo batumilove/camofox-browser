@@ -44,6 +44,9 @@ export function resolveVncConfig(pluginConfig = {}, env = process.env) {
 }
 
 export function buildWatcherEnv({ resolution, vncPassword, viewOnly, vncPort, novncPort, statusFile }, env = process.env) {
+  if (env.VNC_BIND && !['127.0.0.1', '::1', 'localhost'].includes(env.VNC_BIND) && !vncPassword) {
+    throw new Error('A non-loopback VNC listener requires a password');
+  }
   return compactEnv({
     PATH: env.PATH,
     HOME: env.HOME,
@@ -63,10 +66,11 @@ export function buildWatcherEnv({ resolution, vncPassword, viewOnly, vncPort, no
  */
 export function startWatcher({ resolution, vncPassword, viewOnly, vncPort, novncPort, log, events }) {
   const watcherPath = path.join(__dirname, 'vnc-watcher.sh');
+  const watcherEnv = buildWatcherEnv({ resolution, vncPassword, viewOnly, vncPort, novncPort });
   const statusDir = fs.mkdtempSync(path.join(os.tmpdir(), 'camofox-vnc-'));
   const statusFile = path.join(statusDir, 'status');
   const watcher = spawn('sh', [watcherPath], {
-    env: buildWatcherEnv({ resolution, vncPassword, viewOnly, vncPort, novncPort, statusFile }),
+    env: { ...watcherEnv, VNC_STATUS_FILE: statusFile },
     stdio: ['ignore', 'inherit', 'inherit'],
     detached: false,
   });

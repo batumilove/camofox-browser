@@ -437,7 +437,7 @@ describe('createUrlAnonymizer', () => {
   test('preserves public infra domains verbatim', () => {
     const { anonymizeUrl } = createUrlAnonymizer();
     const result = anonymizeUrl('https://challenges.cloudflare.com/cdn-cgi/challenge-platform/main.js');
-    expect(result.includes('challenges.cloudflare.com')).toBeTruthy();
+    expect(result).toContain('https://cloudflare.com/');
     expect(!result.includes('main.js')).toBeTruthy();
   });
 
@@ -445,12 +445,12 @@ describe('createUrlAnonymizer', () => {
     const { anonymizeUrl } = createUrlAnonymizer();
     const sites = [
       ['https://www.amazon.com/dp/B09876', 'amazon.com'],
-      ['https://old.reddit.com/r/programming', 'old.reddit.com'],
+      ['https://old.reddit.com/r/programming', 'reddit.com'],
       ['https://www.linkedin.com/in/someone', 'linkedin.com'],
       ['https://twitter.com/user/status/123', 'twitter.com'],
       ['https://www.facebook.com/profile', 'facebook.com'],
       ['https://www.instagram.com/p/abc', 'instagram.com'],
-      ['https://open.spotify.com/track/123', 'open.spotify.com'],
+      ['https://open.spotify.com/track/123', 'spotify.com'],
       ['https://discord.com/channels/123', 'discord.com'],
       ['https://www.nytimes.com/2026/article', 'nytimes.com'],
       ['https://stackoverflow.com/questions/123', 'stackoverflow.com'],
@@ -557,7 +557,7 @@ describe('createUrlAnonymizer', () => {
 
   test('handles data/blob/javascript URIs', () => {
     const { anonymizeUrl } = createUrlAnonymizer();
-    expect(anonymizeUrl('data:text/html).toBe(<h1>secret</h1>'));
+    expect(anonymizeUrl('data:text/plain,fixture')).toBe('[data-uri]');
     expect(anonymizeUrl('blob:https://example.com/abc')).toBe('[blob-uri]');
     expect(anonymizeUrl('javascript:alert(1)')).toBe('[javascript-uri]');
   });
@@ -577,7 +577,7 @@ describe('createUrlAnonymizer', () => {
       'https://mysite.com/callback?code=yyy',
     ];
     const result = anonymizeChain(chain);
-    expect(result.includes('accounts.google.com')).toBeTruthy();
+    expect(result).toContain('https://google.com/');
     expect(!result.includes('mysite.com')).toBeTruthy();
     expect(result.includes('\u2192')).toBeTruthy();
     // Both mysite.com entries should have same hash

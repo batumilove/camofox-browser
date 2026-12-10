@@ -63,8 +63,8 @@ describe('no embedded secrets in distributed files', () => {
     expect(source).toContain('url.pathname === "/source"');
     expect(source).toContain('url.pathname === "/health"');
     expect(source).toContain('Access-Control-Allow-Origin');
-    expect(source).toContain('CF-Connecting-IP');
-    expect(source).toContain('isDuplicate(payload.signature)');
+    expect(source).toContain('env.REPORT_TOKEN');
+    expect(source).toContain('env.REPORTS.idFromName');
     expect(source).toContain('__COMMIT_SHA__');
     expect(source).toContain('__SOURCE_SHA256__');
   });
@@ -74,10 +74,10 @@ describe('no embedded secrets in distributed files', () => {
     expect(toml).toContain('name = "camofox-telemetry"');
   });
 
-  test('deploy workflow triggers on worker changes from main', () => {
+  test('deploy workflow requires an explicit dispatch', () => {
     const workflow = readFileSync(join(__dirname, '../../.github/workflows/telemetry-deploy.yml'), 'utf-8');
-    expect(workflow).toContain('workers/crash-reporter/**');
-    expect(workflow).toContain('branches: [master]');
+    expect(workflow).toContain('workflow_dispatch:');
+    expect(workflow).not.toContain('  push:');
     expect(workflow).toContain('CLOUDFLARE_API_TOKEN');
     expect(workflow).toContain('CLOUDFLARE_ACCOUNT_ID');
     expect(workflow).toContain('__COMMIT_SHA__');

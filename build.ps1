@@ -19,10 +19,10 @@
     Target architecture: x86_64 or aarch64 (default: x86_64).
 
 .PARAMETER CamoufoxVersion
-    Camoufox version (default: 135.0.1).
+    Camoufox version (default: 152.0.4).
 
 .PARAMETER CamoufoxRelease
-    Camoufox release channel (default: beta.24).
+    Camoufox release channel (default: beta.28).
 
 .PARAMETER ContainerName
     Docker container name (default: camofox-browser).
@@ -43,8 +43,9 @@ param(
     [ValidateSet('x86_64', 'aarch64')]
     [string]$Arch = 'x86_64',
 
-    [string]$CamoufoxVersion = '135.0.1',
-    [string]$CamoufoxRelease = 'beta.24',
+    [string]$CamoufoxVersion = '152.0.4',
+    [string]$CamoufoxRelease = 'beta.28',
+    [string]$CamoufoxSha256 = $env:CAMOUFOX_SHA256,
     [string]$ContainerName = 'camofox-browser',
     [int]$HostPort = 9377
 )
@@ -61,13 +62,15 @@ $ContainerPort = 9377
 if ($Arch -eq 'aarch64') {
     $CamoufoxArch = 'arm64'
     $YtDlpSuffix = '_aarch64'
+    $YtDlpSha256 = 'b16e4dab368a816cd05d477d698a605a6ae87ccee1c8ffd38fa21d7254141fcc'
 } else {
     $CamoufoxArch = 'x86_64'
     $YtDlpSuffix = ''
+    $YtDlpSha256 = '58162f9bfdc27458ea47bfcb311cf47028f17d8154a8bf7d689861d46399230a'
 }
 
 $CamoufoxUrl = "https://github.com/daijro/camoufox/releases/download/v$CamoufoxVersion-$CamoufoxRelease/camoufox-$CamoufoxVersion-$CamoufoxRelease-lin.$CamoufoxArch.zip"
-$YtDlpUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux$YtDlpSuffix"
+$YtDlpUrl = "https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp_linux$YtDlpSuffix"
 
 function Write-Step {
     param([string]$Message)
@@ -78,36 +81,36 @@ function Invoke-Fetch {
     Write-Step "Creating dist directory..."
     New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 
-    if (-not (Test-Path $CamoufoxZip)) {
-        Write-Step "Downloading Camoufox browser ($CamoufoxArch)..."
-        Write-Host "  URL: $CamoufoxUrl"
-        curl.exe -L -o $CamoufoxZip $CamoufoxUrl
-        Write-Host "  Downloaded: $(Get-Item $CamoufoxZip | Select-Object -ExpandProperty Length) bytes"
-    } else {
-        Write-Host "  [SKIP] Camoufox already downloaded"
-    }
+    Get-VerifiedFile $CamoufoxUrl $CamoufoxZip $CamoufoxSha256
+    Get-VerifiedFile $YtDlpUrl $YtDlpBin $YtDlpSha256
+}
 
-    if (-not (Test-Path $YtDlpBin)) {
-        Write-Step "Downloading yt-dlp ($Arch)..."
-        Write-Host "  URL: $YtDlpUrl"
-        curl.exe -L -o $YtDlpBin $YtDlpUrl
-        Write-Host "  Downloaded: $(Get-Item $YtDlpBin | Select-Object -ExpandProperty Length) bytes"
-    } else {
-        Write-Host "  [SKIP] yt-dlp already downloaded"
+function Get-VerifiedFile($Url, $Dest, $Digest) {
+    if ($Digest -notmatch '^[0-9a-fA-F]{64}$') { throw "Expected a SHA-256 digest for $Dest" }
+    if ((Test-Path $Dest) -and (Get-FileHash $Dest -Algorithm SHA256).Hash -eq $Digest) { return }
+    $part = "$Dest.$([guid]::NewGuid()).part"
+    try {
+        curl.exe -fsSL --proto '=https' --proto-redir '=https' -o $part $Url
+        if ($LASTEXITCODE -ne 0 -or (Get-FileHash $part -Algorithm SHA256).Hash -ne $Digest) {
+            throw "Download verification failed for $Dest"
+        }
+        Move-Item -Force $part $Dest
+    } finally {
+        if (Test-Path $part) { Remove-Item $part }
     }
 }
 
 function Invoke-Build {
-    Invoke-Fetch
-
     Write-Step "Building Docker image: $ImageTag"
     docker build `
-        --build-arg "ARCH=$Arch" `
+        --build-arg "CAMOUFOX_SHA256=$CamoufoxSha256" `
+        --build-arg "ARCH=$CamoufoxArch" `
         --build-arg "CAMOUFOX_VERSION=$CamoufoxVersion" `
         --build-arg "CAMOUFOX_RELEASE=$CamoufoxRelease" `
         -t $ImageTag `
         -f (Join-Path $ProjectRoot 'Dockerfile') `
         $ProjectRoot
+    if ($LASTEXITCODE -ne 0) { throw "Docker build failed" }
 }
 
 function Invoke-Up {
@@ -126,7 +129,8 @@ function Invoke-Up {
     docker run -d `
         --restart unless-stopped `
         --name $ContainerName `
-        -p "${HostPort}:${ContainerPort}" `
+        -e CAMOFOX_BIND_HOST=0.0.0.0 -e CAMOFOX_ACCESS_KEY -e CAMOFOX_TENANT_ID -e CAMOFOX_ALLOWED_ORIGINS `
+        -p "127.0.0.1:${HostPort}:${ContainerPort}" `
         $ImageTag
 
     Write-Host "Container started. Server should be available at http://localhost:$HostPort" -ForegroundColor Green

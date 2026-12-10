@@ -47,21 +47,14 @@ RUN apt-get update && apt-get install -y \
     python3 \
     && rm -rf /var/lib/apt/lists/*
 
-# Download and install Camoufox
-RUN set -eux; \
-    case "${TARGETARCH}" in \
-      amd64) CAMOUFOX_ARCH="x86_64" ;; \
-      arm64) CAMOUFOX_ARCH="arm64" ;; \
-      *) echo "Unsupported arch: ${TARGETARCH}" && exit 1 ;; \
-    esac; \
-    mkdir -p /root/.cache/camoufox; \
-    curl -fSL "https://github.com/daijro/camoufox/releases/download/v${CAMOUFOX_VERSION}-${CAMOUFOX_RELEASE}/camoufox-${CAMOUFOX_VERSION}-${CAMOUFOX_RELEASE}-lin.${CAMOUFOX_ARCH}.zip" \
-      -o /tmp/camoufox.zip; \
-    (unzip -q /tmp/camoufox.zip -d /root/.cache/camoufox || true); \
-    chmod -R 755 /root/.cache/camoufox; \
-    echo "{\"version\":\"${CAMOUFOX_VERSION}\",\"release\":\"${CAMOUFOX_RELEASE}\"}" > /root/.cache/camoufox/version.json; \
-    test -f /root/.cache/camoufox/camoufox-bin && echo "Camoufox installed successfully"; \
-    rm /tmp/camoufox.zip
+COPY scripts/fetch-verified.sh scripts/install-camoufox.sh /tmp/
+ARG CAMOUFOX_SHA256_AMD64
+ARG CAMOUFOX_SHA256_ARM64
+RUN case "$TARGETARCH" in \
+      amd64) sh /tmp/install-camoufox.sh x86_64 "$CAMOUFOX_SHA256_AMD64" ;; \
+      arm64) sh /tmp/install-camoufox.sh arm64 "$CAMOUFOX_SHA256_ARM64" ;; \
+      *) exit 1 ;; \
+    esac
 
 WORKDIR /app
 
@@ -69,7 +62,7 @@ COPY package.json package-lock.json ./
 COPY scripts/ ./scripts/
 # Build tools are needed when better-sqlite3 has no native prebuild for the target.
 # Trixie's glibc also supports the upstream arm64 prebuild at runtime.
-RUN npm ci --omit=dev \
+RUN CAMOFOX_SKIP_DOWNLOAD=1 npm ci --omit=dev \
     && apt-get purge -y --auto-remove build-essential \
     && rm -rf /var/lib/apt/lists/*
 
@@ -92,6 +85,11 @@ RUN case "${TARGETARCH}" in \
     esac; \
     sh scripts/install-plugin-deps.sh
 
+# Node owns state and a private temporary directory. Keep the verified executable root-owned.
+RUN install -d -o node -g node -m 0700 /home/node/.camofox /home/node/tmp
+ENV HOME=/home/node TMPDIR=/home/node/tmp
+USER node
+RUN /home/node/.cache/camoufox/camoufox-bin --version
 ENV NODE_ENV=production
 ENV CAMOFOX_PORT=9377
 

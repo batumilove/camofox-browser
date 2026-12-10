@@ -117,17 +117,19 @@ describe('lib/downloads', () => {
         downloads: [],
         downloadEventSequence: 0,
         visitedUrls: new Set(),
-        page: { on: (_event, callback) => { handler = callback; } },
+        page: { isClosed: () => false, on: (_event, callback) => { handler = callback; } },
       };
       const log = () => {};
+      const filePath = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'camofox-test-')), 'fixture');
       const download = {
         suggestedFilename: () => 'slow.txt',
         url: () => 'https://example.com/slow.txt',
-        saveAs: async (filePath) => {
+        path: async () => {
           await savePending;
           await fs.writeFile(filePath, 'done');
+          return filePath;
         },
-        failure: async () => null,
+        delete: async () => fs.rm(path.dirname(filePath), { recursive: true, force: true }),
       };
 
       attachDownloadListener(tabState, 'tab-1', log);
@@ -139,6 +141,7 @@ describe('lib/downloads', () => {
 
       releaseSave();
       await save;
+      expect(tabState.downloads[0].bytes).toBe(4);
       await clearTabDownloads(tabState);
     });
   });

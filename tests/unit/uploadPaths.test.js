@@ -4,6 +4,8 @@ import path from 'node:path';
 import { describe, expect, test } from '@jest/globals';
 import { resolveUploadPaths } from '../../lib/upload-paths.js';
 
+import { getUserPersistencePaths } from '../../lib/persistence.js';
+
 describe('resolveUploadPaths', () => {
   test('allows files and symlinks that resolve inside the upload directory', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'camofox-uploads-'));
@@ -16,6 +18,23 @@ describe('resolveUploadPaths', () => {
       const realFile = await fs.realpath(file);
       await expect(resolveUploadPaths({ uploadsDir: root, filePaths: [file, path.join(root, 'link.txt')] }))
         .resolves.toEqual([realFile, realFile]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('scopes the staging directory to the authenticated owner', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'camofox-owner-'));
+    try {
+      const { userDir } = getUserPersistencePaths(root, 'reader');
+      await fs.mkdir(userDir);
+      const own = path.join(userDir, 'article.txt');
+      const shared = path.join(root, 'shared.txt');
+      await fs.writeFile(own, 'fixture');
+      await fs.writeFile(shared, 'fixture');
+      const scope = { uploadsDir: root, tenantId: 'reader' };
+      await expect(resolveUploadPaths({ ...scope, filePaths: [own] })).resolves.toEqual([await fs.realpath(own)]);
+      await expect(resolveUploadPaths({ ...scope, filePaths: [shared] })).rejects.toMatchObject({ code: 'upload_path_outside_root' });
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
@@ -57,7 +76,7 @@ describe('resolveUploadPaths', () => {
   test('rejects an unavailable upload directory', async () => {
     await expect(resolveUploadPaths({
       uploadsDir: path.join(os.tmpdir(), 'camofox-missing-uploads-directory'),
-      filePaths: [],
+      filePaths: [path.join(os.tmpdir(), 'fixture.txt')],
     })).rejects.toMatchObject({ code: 'uploads_dir_not_found' });
   });
 });
