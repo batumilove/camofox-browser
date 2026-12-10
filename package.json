@@ -166,11 +166,14 @@
       "glob": "13.0.6"
     },
     "swagger-jsdoc": {
-      "glob": "13.0.6"
+      "glob": "14.0.9"
     },
-    "qs": "6.16.0",
-    "fast-uri": "3.1.7",
-    "hono": "4.13.5"
+    "qs": "6.17.2",
+    "fast-uri": "3.1.9",
+    "hono": "4.13.24",
+    "camoufox-js": {
+      "glob": "14.0.9"
+    }
   },
   "bin": {
     "camofox-browser": "./bin/camofox-browser.js",
