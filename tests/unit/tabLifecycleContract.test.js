@@ -115,29 +115,25 @@ describe('Tab Lifecycle Contract', () => {
   });
 
   describe('Popup/new-window policy (JO-2456)', () => {
+    async function findManagedPopup(client) {
+      const deadline = Date.now() + 8000;
+      do {
+        const { tabs } = await client.request('GET', `/tabs?userId=${client.userId}`);
+        const popup = tabs.find(tab => tab.url.includes('/popup-target'));
+        if (popup) return popup;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      } while (Date.now() < deadline);
+      throw new Error('The popup did not become a managed tab');
+    }
+
     test('target=_blank link creates a managed tab', async () => {
       const client = createClient(serverUrl);
       try {
         const { tabId } = await client.createTab(`${testSiteUrl}/popup-source`);
 
-        // Trigger the browser primitive directly. This suite verifies popup
-        // registration, not the separate /click route and its ref rebuilding.
-        await client.request('POST', `/tabs/${tabId}/evaluate`, {
-          userId: client.userId,
-          expression: "document.querySelector('#blankLink').click()",
-        });
-
-        // Wait briefly for popup event to register
-        await new Promise(r => setTimeout(r, 1500));
-
-        // List tabs — should see more than 1 tab (the popup is now managed)
-        const res = await client.request('GET', `/tabs?userId=${client.userId}`);
-        expect(res.tabs.length).toBeGreaterThanOrEqual(2);
-
-        // Find the popup tab
-        const popupTab = res.tabs.find(t => t.url.includes('/popup-target'));
-        expect(popupTab).toBeDefined();
-        expect(popupTab.tabId).toBeDefined();
+        await client.click(tabId, { selector: '#blankLink' });
+        const popupTab = await findManagedPopup(client);
+        expect(popupTab.tabId).not.toBe(tabId);
 
         // The popup tab should be closeable via the API
         await client.closeTab(popupTab.tabId);
@@ -154,21 +150,9 @@ describe('Tab Lifecycle Contract', () => {
       try {
         const { tabId } = await client.createTab(`${testSiteUrl}/popup-source`);
 
-        // Trigger the browser primitive directly. This keeps the lifecycle
-        // assertion independent from /click post-action snapshot behavior.
-        await client.request('POST', `/tabs/${tabId}/evaluate`, {
-          userId: client.userId,
-          expression: "document.querySelector('#openBtn').click()",
-        });
-
-        // Wait briefly for popup event to register
-        await new Promise(r => setTimeout(r, 1500));
-
-        // List tabs — popup should be tracked
-        const res = await client.request('GET', `/tabs?userId=${client.userId}`);
-        const popupTab = res.tabs.find(t => t.url.includes('/popup-target'));
-        expect(popupTab).toBeDefined();
-        expect(popupTab.tabId).toBeDefined();
+        await client.click(tabId, { selector: '#openBtn' });
+        const popupTab = await findManagedPopup(client);
+        expect(popupTab.tabId).not.toBe(tabId);
       } finally {
         await client.cleanup();
       }
