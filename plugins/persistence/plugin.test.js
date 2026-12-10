@@ -13,7 +13,7 @@ describe('persistence plugin', () => {
     events = createPluginEvents();
     mockApp = { delete: jest.fn() };
     ctx = {
-      events,
+      events, resettingUsers: new Set(), sessionCreations: new Map(),
       config: { cookiesDir: path.join(tmpDir, 'cookies') },
       log: jest.fn(),
       auth: () => (req, res, next) => next(),
@@ -58,8 +58,8 @@ describe('persistence plugin', () => {
     await register(mockApp, ctx, { profileDir: tmpDir });
 
     const mockContext = {
-      storageState: jest.fn(async ({ path: p }) => {
-        await fs.writeFile(p, JSON.stringify({ cookies: [{ name: 'x', value: 'y', domain: '.test.com', path: '/' }] }));
+      storageState: jest.fn(async () => {
+        return { cookies: [{ name: 'x', value: 'y', domain: '.test.com', path: '/' }] };
       }),
     };
 
@@ -118,8 +118,8 @@ describe('persistence plugin', () => {
     await register(mockApp, ctx, { profileDir: tmpDir });
 
     const mockContext = {
-      storageState: jest.fn(async ({ path: p }) => {
-        await fs.writeFile(p, JSON.stringify({ cookies: [], origins: [] }));
+      storageState: jest.fn(async () => {
+        return { cookies: [], origins: [] };
       }),
     };
 
@@ -139,8 +139,8 @@ describe('persistence plugin', () => {
     await register(mockApp, ctx, { profileDir: tmpDir });
     const contextA = { storageState: jest.fn() };
     const contextB = {
-      storageState: jest.fn(async ({ path: targetPath }) => {
-        await fs.writeFile(targetPath, JSON.stringify({ cookies: [], origins: [] }));
+      storageState: jest.fn(async () => {
+        return { cookies: [], origins: [] };
       }),
     };
 
@@ -162,8 +162,8 @@ describe('persistence plugin', () => {
   test('identity-less teardown events cannot checkpoint or remove a replacement', async () => {
     await register(mockApp, ctx, { profileDir: tmpDir });
     const context = {
-      storageState: jest.fn(async ({ path: targetPath }) => {
-        await fs.writeFile(targetPath, JSON.stringify({ cookies: [], origins: [] }));
+      storageState: jest.fn(async () => {
+        return { cookies: [], origins: [] };
       }),
     };
 
@@ -214,6 +214,41 @@ describe('persistence plugin', () => {
     });
   });
 
+  test('reset waits for creation before closing and erasing only the selected profile and traces', async () => {
+    const { userTracesDir } = await import('../../lib/tracing.js');
+    ctx.config.tracesDir = path.join(tmpDir, 'traces');
+    await register(mockApp, ctx, { profileDir: tmpDir });
+    const traces = ['reader', 'other'].map(id => userTracesDir(ctx.config.tracesDir, id));
+    for (const dir of traces) await fs.mkdir(dir, { recursive: true });
+    let finish;
+    ctx.sessionCreations.set('reader', new Promise(resolve => { finish = resolve; }));
+    const handler = mockApp.delete.mock.calls[0].at(-1);
+    const res = { json: jest.fn(), status: jest.fn().mockReturnThis() };
+    const reset = handler({ params: { userId: 'reader' } }, res);
+    expect(ctx.resettingUsers.has('reader')).toBe(true);
+    expect(ctx.destroySession).not.toHaveBeenCalled();
+    expect(res.json).not.toHaveBeenCalled();
+    finish();
+    await reset;
+    expect(ctx.destroySession).toHaveBeenCalledTimes(1);
+    expect(ctx.resettingUsers.has('reader')).toBe(false);
+    await expect(fs.stat(traces[0])).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await fs.stat(traces[1])).isDirectory()).toBe(true);
+  });
+
+  test('expires an old checkpoint before restoring when retention is configured', async () => {
+    const { getUserPersistencePaths } = await import('../../lib/persistence.js');
+    const paths = getUserPersistencePaths(tmpDir, 'reader');
+    await fs.mkdir(paths.userDir);
+    await fs.writeFile(paths.storageStatePath, JSON.stringify({ cookies: [] }));
+    await fs.utimes(paths.storageStatePath, new Date(0), new Date(0));
+    await register(mockApp, ctx, { profileDir: tmpDir, ttlDays: 1 });
+    const contextOptions = {};
+    await events.emitAsync('session:creating', { userId: 'reader', contextOptions });
+    expect(contextOptions.storageState).toBeUndefined();
+    await expect(fs.stat(paths.userDir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   test('DELETE storage_state invalidates an in-flight checkpoint without waiting for serialization', async () => {
     await register(mockApp, ctx, { profileDir: tmpDir });
     const handler = mockApp.delete.mock.calls
@@ -225,10 +260,10 @@ describe('persistence plugin', () => {
     const checkpointBlocked = new Promise(resolve => { finishCheckpoint = resolve; });
     const checkpointStarted = new Promise(resolve => { markCheckpointStarted = resolve; });
     const mockContext = {
-      storageState: jest.fn(async ({ path: targetPath }) => {
+      storageState: jest.fn(async () => {
         markCheckpointStarted();
         await checkpointBlocked;
-        await fs.writeFile(targetPath, JSON.stringify({ cookies: [], origins: [] }));
+        return { cookies: [], origins: [] };
       }),
     };
     await events.emitAsync('session:created', { userId: 'user-race', context: mockContext });
@@ -258,12 +293,12 @@ describe('persistence plugin', () => {
     let markFirstStarted;
     const firstStarted = new Promise(resolve => { markFirstStarted = resolve; });
     const mockContext = {
-      storageState: jest.fn(async ({ path: targetPath }) => {
+      storageState: jest.fn(async () => {
         if (mockContext.storageState.mock.calls.length === 1) {
           markFirstStarted();
           await firstBlocked;
         }
-        await fs.writeFile(targetPath, JSON.stringify({ cookies: [], origins: [] }));
+        return { cookies: [], origins: [] };
       }),
     };
     await events.emitAsync('session:created', { userId: 'burst', context: mockContext });
@@ -284,16 +319,16 @@ describe('persistence plugin', () => {
     let firstStartedResolve;
     const firstStarted = new Promise(resolve => { firstStartedResolve = resolve; });
     const mockContext = {
-      storageState: jest.fn(async ({ path: targetPath }) => {
+      storageState: jest.fn(async () => {
         const call = mockContext.storageState.mock.calls.length;
         if (call === 1) {
           firstStartedResolve();
           await firstBlocked;
         }
-        await fs.writeFile(targetPath, JSON.stringify({
+        return {
           cookies: [{ name: call === 1 ? 'old' : 'latest', value: '1' }],
           origins: [],
-        }));
+        };
       }),
     };
     await events.emitAsync('session:created', { userId: 'serialized', context: mockContext });
@@ -407,8 +442,8 @@ describe('persistence plugin', () => {
     await register(mockApp, ctx, { profileDir: tmpDir });
 
     const mockContext = {
-      storageState: jest.fn(async ({ path: p }) => {
-        await fs.writeFile(p, JSON.stringify({ cookies: [], origins: [] }));
+      storageState: jest.fn(async () => {
+        return { cookies: [], origins: [] };
       }),
     };
     await events.emitAsync('session:created', { userId: 'user-no-idb', context: mockContext });
@@ -429,8 +464,8 @@ describe('persistence plugin', () => {
     await register(mockApp, ctx, { profileDir: tmpDir, indexedDB: true });
 
     const mockContext = {
-      storageState: jest.fn(async ({ path: p }) => {
-        await fs.writeFile(p, JSON.stringify({ cookies: [], origins: [] }));
+      storageState: jest.fn(async () => {
+        return { cookies: [], origins: [] };
       }),
     };
     await events.emitAsync('session:created', { userId: 'user-idb', context: mockContext });

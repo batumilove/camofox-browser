@@ -54,8 +54,19 @@
       "description": "OpenClaw-compatible endpoints (deprecated)."
     }
   ],
+  "security": [
+    {
+      "AccessKeyAuth": []
+    }
+  ],
   "components": {
     "securitySchemes": {
+      "AdminKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-admin-key",
+        "description": "CAMOFOX_ADMIN_KEY for process-wide maintenance."
+      },
       "BearerAuth": {
         "type": "http",
         "scheme": "bearer",
@@ -64,7 +75,7 @@
       "AccessKeyAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Bearer token matching CAMOFOX_ACCESS_KEY. When set, gates all routes except /health, cookie import, and /stop. Acts as a superkey -- also accepted by endpoints that normally require CAMOFOX_API_KEY."
+        "description": "Bearer token matching CAMOFOX_ACCESS_KEY. Required for ordinary routes on a remote listener and bound to CAMOFOX_TENANT_ID. Cookie import uses the API key. Maintenance uses x-admin-key."
       }
     },
     "schemas": {
@@ -210,6 +221,7 @@
     },
     "/health": {
       "get": {
+        "security": [],
         "tags": [
           "System"
         ],
@@ -303,6 +315,11 @@
     },
     "/pressure/cleanup": {
       "post": {
+        "security": [
+          {
+            "AdminKeyAuth": []
+          }
+        ],
         "tags": [
           "System"
         ],
@@ -2878,7 +2895,7 @@
         "description": "Stops the browser and closes all sessions. Requires x-admin-key header.",
         "security": [
           {
-            "BearerAuth": []
+            "AdminKeyAuth": []
           }
         ],
         "responses": {

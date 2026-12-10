@@ -214,14 +214,15 @@ describe('relay URL override', () => {
 
   test('default URL is camofox-telemetry.askjo.workers.dev', async () => {
     createReporter({ crashReportEnabled: true });
-    // sendToRelay uses the module-level _relayUrl set by createReporter
     await sendToRelay({ type: 'crash', signature: '11223344', title: 't', body: 'b', labels: [] });
     expect(fetchCalls[0].url).toBe('https://camofox-telemetry.askjo.workers.dev/report');
   });
 
   test('custom URL via config.crashReportUrl', async () => {
-    createReporter({ crashReportEnabled: true, crashReportUrl: 'https://my-relay.example.com/report' });
-    await sendToRelay({ type: 'crash', signature: '11223344', title: 't', body: 'b', labels: [] });
+    const reporter = createReporter({ crashReportEnabled: true, crashReportUrl: 'https://my-relay.example.com/report', crashReportToken: 'test' });
+    await reporter.reportCrash(new Error('fixture'));
+    expect(fetchCalls[0].opts.headers.Authorization).toBe('Bearer test');
+    expect(fetchCalls[0].opts.redirect).toBe('error');
     expect(fetchCalls[0].url).toBe('https://my-relay.example.com/report');
   });
 

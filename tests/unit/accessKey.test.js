@@ -6,7 +6,7 @@
  */
 import { describe, test, expect } from '@jest/globals';
 import { jest } from '@jest/globals';
-import { accessKeyMiddleware, requireAuth } from '../../lib/auth.js';
+import { accessKeyMiddleware, bindRequestOwner, checkPathOwner, requireAuth } from '../../lib/auth.js';
 
 // --- Helpers ---
 
@@ -41,11 +41,11 @@ const WRONG_KEY = 'wrong-key-nope';
 // --------------------------------------------------------------------
 
 describe('accessKeyMiddleware', () => {
-  describe('when accessKey is NOT set (backward-compatible)', () => {
+  describe('when accessKey is not set', () => {
     const mw = accessKeyMiddleware({ accessKey: '' });
 
-    test('passes through all requests without Authorization header', () => {
-      const req = mockReq({ path: '/tabs' });
+    test('allows a local client using the loopback host', () => {
+      const req = mockReq({ path: '/tabs', remoteAddress: '127.0.0.1', headers: { host: '127.0.0.1' } });
       const res = mockRes();
       const next = jest.fn();
       mw(req, res, next);
@@ -53,12 +53,13 @@ describe('accessKeyMiddleware', () => {
       expect(res._status).toBeNull();
     });
 
-    test('passes through gated route without header', () => {
+    test('denies an uncredentialed remote client', () => {
       const req = mockReq({ method: 'POST', path: '/tabs' });
       const res = mockRes();
       const next = jest.fn();
       mw(req, res, next);
-      expect(next).toHaveBeenCalled();
+      expect(res._status).toBe(403);
+      expect(next).not.toHaveBeenCalled();
     });
 
     test('passes through /health', () => {
@@ -84,16 +85,16 @@ describe('accessKeyMiddleware', () => {
       expect(res._status).toBeNull();
     });
 
-    test('exempts POST /sessions/:userId/cookies when apiKey is set', () => {
-      const req = mockReq({ method: 'POST', path: '/sessions/user123/cookies' });
+    test('accepts the import credential on the cookie route', () => {
+      const req = mockReq({ method: 'POST', path: '/sessions/user123/cookies', headers: { authorization: `Bearer ${API_KEY}` } });
       const res = mockRes();
       const next = jest.fn();
       mw(req, res, next);
       expect(next).toHaveBeenCalled();
     });
 
-    test('exempts POST /stop when adminKey is set', () => {
-      const req = mockReq({ method: 'POST', path: '/stop' });
+    test('accepts the admin credential for stop', () => {
+      const req = mockReq({ method: 'POST', path: '/stop', headers: { 'x-admin-key': ADMIN_KEY } });
       const res = mockRes();
       const next = jest.fn();
       mw(req, res, next);
@@ -302,7 +303,7 @@ describe('accessKeyMiddleware', () => {
       const next = jest.fn();
       mw(req, res, next);
       expect(next).not.toHaveBeenCalled();
-      expect(res._status).toBe(401);
+      expect(res._status).toBe(403);
     });
 
     test('does NOT exempt POST /sessions/:userId/cookies when apiKey is NOT set', () => {
@@ -315,7 +316,7 @@ describe('accessKeyMiddleware', () => {
       expect(res._status).toBe(401);
     });
 
-    test('POST /stop with access key passes when adminKey is NOT set', () => {
+    test('POST /stop with access key is denied when adminKey is NOT set', () => {
       const mw = accessKeyMiddleware({ accessKey: ACCESS_KEY, adminKey: '', apiKey: API_KEY });
       const req = mockReq({
         method: 'POST',
@@ -325,7 +326,8 @@ describe('accessKeyMiddleware', () => {
       const res = mockRes();
       const next = jest.fn();
       mw(req, res, next);
-      expect(next).toHaveBeenCalled();
+      expect(next).not.toHaveBeenCalled();
+      expect(res._status).toBe(403);
     });
   });
 });
@@ -547,5 +549,35 @@ describe('middleware function naming', () => {
   test('requireAuth returns named function', () => {
     const mw = requireAuth({ apiKey: '', nodeEnv: 'development' });
     expect(mw.name).toBe('requireAuthCheck');
+  });
+});
+
+describe('configured tenant ownership', () => {
+  const config = { bindHost: '0.0.0.0', tenantId: 'reader', accessKey: ACCESS_KEY };
+  test('remote binding requires a credential and tenant', () => {
+    expect(() => accessKeyMiddleware({ ...config, tenantId: '' })).toThrow();
+    expect(() => accessKeyMiddleware({ ...config, accessKey: '' })).toThrow();
+  });
+  test.each(['/tabs', '/navigate', '/sessions/reader/traces'])('binds the owner on %s', path => {
+    const req = mockReq({ path, headers: { authorization: 'Bearer ' + ACCESS_KEY } });
+    req.body = {};
+    const next = jest.fn();
+    const res = mockRes();
+    accessKeyMiddleware(config)(req, res, () => bindRequestOwner(req, res, next));
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.body.userId).toBe('reader');
+    expect(req.query.userId).toBe('reader');
+  });
+  test.each(['query', 'body', 'path'])('denies another owner in the %s', source => {
+    const req = { tenantId: 'reader', query: {}, body: {} };
+    const res = mockRes();
+    const next = jest.fn();
+    if (source === 'path') checkPathOwner(req, res, next, 'other');
+    else {
+      req[source].userId = 'other';
+      bindRequestOwner(req, res, next);
+    }
+    expect(next).not.toHaveBeenCalled();
+    expect(res._status).toBe(403);
   });
 });

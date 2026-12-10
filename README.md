@@ -28,7 +28,7 @@
 <br/>
 
 ```bash
-git clone https://github.com/jo-inc/camofox-browser && cd camofox-browser
+git clone https://github.com/batumilove/camofox-browser && cd camofox-browser
 npm install && npm start
 # -> http://localhost:9377
 ```
@@ -65,7 +65,7 @@ This project wraps that engine in a REST API built for agents: accessibility sna
 - **OpenAPI Docs** - auto-generated spec at [`/openapi.json`](http://localhost:9377/openapi.json) and interactive docs at [`/docs`](http://localhost:9377/docs)
 - **Structured Extract** - `POST /tabs/:tabId/extract` with a JSON Schema that maps properties to snapshot refs via `x-ref`
 - **Session Tracing** - opt-in per-session Playwright trace capture (screenshots + DOM snapshots + network) with API endpoints to list, fetch, and delete trace zips
-- **Telemetry** - automatic [anonymized crash/hang telemetry](lib/reporter.js#L28-L290) via GitHub Issues. Identifies which sites cause failures and common failure patterns. Private domains are HMAC-hashed, paths/params stripped, tokens/IPs redacted. Opt-out with `CAMOFOX_CRASH_REPORT_ENABLED=false`.
+- **Telemetry** - optional [anonymized crash/hang telemetry](lib/reporter.js#L28-L290) via GitHub Issues. Identifies which sites cause failures and common failure patterns. Private domains are HMAC-hashed, paths/params stripped, tokens/IPs redacted. Enable with `CAMOFOX_CRASH_REPORT_ENABLED=true`.
 
 ## Optional Dependencies
 
@@ -96,7 +96,7 @@ npx @askjo/camofox-browser
 Or from source:
 
 ```bash
-git clone https://github.com/jo-inc/camofox-browser
+git clone https://github.com/batumilove/camofox-browser
 cd camofox-browser
 npm install
 npm start  # downloads Camoufox on first run (~300MB)
@@ -112,64 +112,13 @@ Default port is `9377`. See [Environment Variables](#environment-variables) for 
 
 ### Docker
 
-The included `Makefile` auto-detects your CPU architecture and pre-downloads Camoufox + yt-dlp binaries outside the Docker build, so rebuilds are fast (~30s vs ~3min).
+The image build verifies the Camoufox archive before extraction and runs the service as the Node user. Supply the independently reviewed SHA-256 for the selected version and Linux architecture in `CAMOUFOX_SHA256`. Both `make build` and the PowerShell equivalent `./build.ps1 build` consume it. The multi-architecture publisher uses the repository variables `CAMOUFOX_SHA256_AMD64` and `CAMOUFOX_SHA256_ARM64`.
 
-```bash
-# Build and start (auto-detects arch: aarch64 on M1/M2, x86_64 on Intel)
-make up
-
-# Stop and remove the container
-make down
-
-# Force a clean rebuild (e.g. after upgrading VERSION/RELEASE)
-make reset
-
-# Just download binaries (without building)
-make fetch
-
-# Override arch or version explicitly
-make up ARCH=x86_64
-make up VERSION=135.0.1 RELEASE=beta.24
-```
-
-#### Windows
-
-On Windows, `make` is not available. Use the included `build.ps1` PowerShell script instead:
-
-```powershell
-# Build and start
-.\build.ps1 up
-
-# Stop and remove the container
-.\build.ps1 down
-
-# Build image only
-.\build.ps1 build
-
-# Force a clean rebuild
-.\build.ps1 reset
-
-# Download binaries only (without building)
-.\build.ps1 fetch
-
-# Override architecture
-.\build.ps1 up -Arch x86_64
-.\build.ps1 up -Arch aarch64
-```
-
-> **Note:** PowerShell 7+ (`pwsh`) is recommended but `powershell.exe` (Windows PowerShell 5.1) also works. The script requires Docker Desktop for Windows with the WSL2 backend.
->
-> **Line endings:** This project includes a `.gitattributes` file that forces Unix (`LF`) line endings for `.sh` files. If you've already cloned the repo and get `sh: not found` or `set: Illegal option -` errors during `docker build`, run:
-> ```powershell
-> Get-ChildItem -Recurse *.sh | ForEach-Object { (Get-Content $_) -join "`n" + "`n" | Set-Content $_ -NoNewline }
-> ```
-> This converts shell scripts to LF line endings. Future clones will handle this automatically thanks to `.gitattributes`.
-
-> **WARNING: Do not run `docker build` directly.** The Dockerfile uses bind mounts to pull pre-downloaded binaries from `dist/`. Always use `make up` (or `make fetch` then `make build`) -- it downloads the binaries first.
+`make up` and `./build.ps1 up` publish the container port on the host loopback interface. Set `CAMOFOX_ACCESS_KEY`, `CAMOFOX_TENANT_ID` and `CAMOFOX_ALLOWED_ORIGINS` in the launching environment. For example, an articles deployment can allow `https://articles.example,https://static.example`. Mount a private writable volume at `/home/node/.camofox` for state that should outlive the container.
 
 ### Fly.io
 
-For Fly.io or other remote CI, you'll need a Dockerfile that downloads binaries at build time instead of using bind mounts.
+For Fly.io or other remote CI, you'll need the same verified archive digest and tenant configuration as the local container build.
 
 ### Railway
 
@@ -181,7 +130,7 @@ railway link
 railway up
 ```
 
-Set secrets via the Railway dashboard or CLI:
+Set the remote bind host, access key, tenant ID, approved origins and build digest in Railway. For cookie import also configure the API key:
 ```bash
 railway variables set CAMOFOX_API_KEY="your-generated-key"
 ```
@@ -212,7 +161,7 @@ The same key is used by both the plugin (to authenticate requests) and the serve
 
 > **Why an env var?** The key is a secret. Plugin config in `openclaw.json` is stored in plaintext, so secrets don't belong there. Set `CAMOFOX_API_KEY` in your shell profile, systemd unit, Docker env, or Fly.io secrets.
 
-> **Cookie import is disabled by default.** If `CAMOFOX_API_KEY` is not set, the server rejects all cookie requests with 403.
+> **Cookie import is disabled by default.** If `CAMOFOX_API_KEY` is not set, production and remote cookie imports are rejected. Development loopback requests can import explicitly.
 
 **3. Export cookies from your browser:**
 
@@ -262,13 +211,15 @@ By default, camofox persists each user's cookies and localStorage to `~/.camofox
 
 ```
 ~/.camofox/
-|-- cookies/          # Bootstrap cookie files (Netscape format)
+|-- cookies/          # Files for explicit cookie import
 \-- profiles/         # Persisted session state (auto-managed)
     \-- <hashed-userId>/
-        \-- storage_state.json
+        \-- storage-state.json
 ```
 
 Override the directory with `CAMOFOX_PROFILE_DIR` or set `"profileDir"` in the persistence plugin config. To disable persistence, set `"persistence": { "enabled": false }` in `camofox.config.json`.
+
+Closing or expiring a session checkpoints its state. `DELETE /sessions/:userId/storage_state` waits for session creation, closes the live context, and erases that profile and its traces. Fresh profiles start empty. Configure `plugins.persistence.ttlDays` in `camofox.config.json` to expire inactive checkpoints before restore and during hourly sweeps. The default of zero preserves durable profiles until explicit reset. Use a private, single-writer profile volume per instance. Set retention separately for staged uploads, backups and logs.
 
 By default, storage state contains cookies and localStorage only. To also persist IndexedDB, set `"indexedDB": true` in the persistence plugin config. This captures all serializable IndexedDB records—not only authentication data—and may make snapshots significantly larger and checkpoints slower.
 
@@ -308,11 +259,11 @@ Why traces instead of video: Camoufox is Firefox-based, and Playwright's `record
 
 Tracing cannot be toggled on an existing session. `DELETE /sessions/:userId` first if you need to change the flag.
 
-Storage defaults to `~/.camofox/traces/<hashed-userId>/` and is swept on server startup:
+Storage defaults to `~/.camofox/traces/<hashed-userId>/` and is swept at startup, every ten minutes and after a trace is saved. Completed traces share a 256 MiB budget, with the oldest removed first.
 
 - `CAMOFOX_TRACES_DIR` - base directory (default: `~/.camofox/traces`)
-- `CAMOFOX_TRACES_MAX_BYTES` - max size per trace, removed at next startup if exceeded (default: 50MB)
-- `CAMOFOX_TRACES_TTL_HOURS` - traces older than this are removed at next startup (default: 24)
+- `CAMOFOX_TRACES_MAX_BYTES` - max size per trace, removed at the next sweep if exceeded (default: 50MB)
+- `CAMOFOX_TRACES_TTL_HOURS` - traces older than this are removed at the next sweep (default: 24)
 
 #### Standalone server usage
 
@@ -326,7 +277,8 @@ curl -X POST http://localhost:9377/sessions/agent1/cookies \
 #### Docker / Fly.io / Railway
 
 ```bash
-docker run -p 9377:9377 \
+docker run -p 127.0.0.1:9377:9377 -e CAMOFOX_BIND_HOST=0.0.0.0 \
+  -e CAMOFOX_ACCESS_KEY -e CAMOFOX_TENANT_ID -e CAMOFOX_ALLOWED_ORIGINS \
   -e CAMOFOX_API_KEY="your-generated-key" \
   -v ~/.camofox/cookies:/home/node/.camofox/cookies:ro \
   camofox-browser
@@ -374,7 +326,8 @@ Each browser context gets a unique sticky session, so different users get differ
 Or in Docker:
 
 ```bash
-docker run -p 9377:9377 \
+docker run -p 127.0.0.1:9377:9377 -e CAMOFOX_BIND_HOST=0.0.0.0 \
+  -e CAMOFOX_ACCESS_KEY -e CAMOFOX_TENANT_ID -e CAMOFOX_ALLOWED_ORIGINS \
   -e PROXY_HOST=166.88.179.132 \
   -e PROXY_PORT=46040 \
   -e PROXY_USERNAME=myuser \
@@ -402,7 +355,7 @@ Each report includes the failure type, stack trace, tab health counters (HTTP st
 
 #### How it works
 
-Telemetry is sent to a lightweight Cloudflare Worker endpoint at [`https://camofox-telemetry.askjo.workers.dev`](https://camofox-telemetry.askjo.workers.dev/health). The endpoint holds the GitHub App credentials as environment secrets -- **no secrets are shipped in this package**.
+With reporting enabled, the client sends diagnostics to the configured relay. The upstream default is a Cloudflare Worker endpoint at [`https://camofox-telemetry.askjo.workers.dev`](https://camofox-telemetry.askjo.workers.dev/health). The endpoint holds the GitHub App credentials as environment secrets -- **no secrets are shipped in this package**.
 
 ```
 lib/reporter.js (client, no secrets)
@@ -478,7 +431,7 @@ To file telemetry reports in your own GitHub repo instead of `jo-inc/camofox-bro
    # Edit wrangler.toml: set account_id to your Cloudflare account ID
    npx wrangler deploy
    ```
-   The worker is a single TypeScript file with zero npm dependencies. It also runs on Deno, Bun, or any runtime with the Web Crypto API.
+   The Worker uses a Durable Object per destination repository to coordinate a 30-attempt hourly budget and remember successful deliveries for one hour. It publishes a template containing the validated report type, version and signature.
 
 3. **Set worker secrets:**
    ```bash
@@ -488,12 +441,15 @@ To file telemetry reports in your own GitHub repo instead of `jo-inc/camofox-bro
    # Key must be PKCS#8 DER base64 (not raw PEM)
    openssl pkcs8 -topk8 -inform PEM -outform DER -nocrypt -in your-app.pem | \
      base64 | tr -d '\n' | npx wrangler secret put GH_PRIVATE_KEY
+   npx wrangler secret put REPORT_TOKEN
    # File issues in your repo
    echo "your-org/your-repo" | npx wrangler secret put GH_REPO
    ```
 
 4. **Point camofox-browser to your endpoint:**
    ```bash
+   # Supply the same producer secret in CAMOFOX_CRASH_REPORT_TOKEN
+   export CAMOFOX_CRASH_REPORT_ENABLED=true
    export CAMOFOX_CRASH_REPORT_URL=https://your-worker.your-subdomain.workers.dev/report
    ```
 
@@ -631,10 +587,13 @@ Browser behavior can be tuned in `camofox.config.json`:
 |----------|-------------|---------|
 | `CAMOFOX_PORT` | Server port | `9377` |
 | `PORT` | Server port (fallback, for platforms like Fly.io, Railway) | `9377` |
-| `CAMOFOX_BIND_HOST` | Optional server bind host. Set to `127.0.0.1` for loopback-only access or `0.0.0.0` for IPv4 on all interfaces. When unset, Node uses its default all-interface binding. | - |
+| `CAMOFOX_BIND_HOST` | Optional server bind host. Set to `127.0.0.1` for loopback-only access or `0.0.0.0` for IPv4 on all interfaces. Remote binding requires an access key, tenant and approved origins. | `127.0.0.1` |
 | `CAMOFOX_API_KEY` | Enable cookie import endpoint (disabled if unset) | - |
-| `CAMOFOX_ADMIN_KEY` | Required for `POST /stop` | - |
-| `CAMOFOX_ACCESS_KEY` | If set, all routes (except `/health`, cookie import, and `/stop`) require `Authorization: Bearer <key>`. Lets you safely expose the server beyond loopback. | - |
+| `CAMOFOX_ADMIN_KEY` | Required in `x-admin-key` for `POST /stop` and `POST /pressure/cleanup` | - |
+| `CAMOFOX_ACCESS_KEY` | Bearer credential for ordinary routes. | - |
+| `CAMOFOX_TENANT_ID` | Profile bound to the access credential for this instance. | - |
+| `CAMOFOX_ALLOWED_ORIGINS` | Comma-separated exact canonical HTTPS origins, including any required asset origins. | - |
+| `CAMOFOX_CAPTURE_DOWNLOADS` | Set to `true` for trusted local capture. Scoped tenants have capture disabled. | `false` |
 | `CAMOFOX_EVALUATE_MAX_BODY_SIZE` | Max JSON request body size for `POST /tabs/:tabId/evaluate`; other JSON routes remain limited to `100kb`. | `1mb` |
 | `CAMOUFOX_EXECUTABLE` | External Camoufox executable to use instead of downloading/launching the bundled cache. Must point to a Camoufox bundle with sibling resources. | - |
 | `CAMOUFOX_EXECUTABLE_PATH` | Compatibility alias for `CAMOUFOX_EXECUTABLE` | - |
@@ -644,8 +603,8 @@ Browser behavior can be tuned in `camofox.config.json`:
 | `CAMOFOX_UPLOADS_DIR` | Directory allowed for `POST /tabs/:tabId/upload` file attachments. Paths outside it, including symlink escapes, are rejected. | `~/.camofox/uploads` |
 | `CAMOFOX_PROFILE_DIR` | Directory for persisted session profiles | `~/.camofox/profiles` |
 | `CAMOFOX_TRACES_DIR` | Directory for session trace zips | `~/.camofox/traces` |
-| `CAMOFOX_TRACES_MAX_BYTES` | Max size per trace, removed on next startup if exceeded | `52428800` (50MB) |
-| `CAMOFOX_TRACES_TTL_HOURS` | Traces older than this are swept on startup | `24` |
+| `CAMOFOX_TRACES_MAX_BYTES` | Max size per trace, removed on the next sweep if exceeded | `52428800` (50MB) |
+| `CAMOFOX_TRACES_TTL_HOURS` | Traces older than this are removed at the next sweep | `24` |
 | `MAX_SESSIONS` | Max concurrent browser sessions | `50` |
 | `MAX_TABS_PER_SESSION` | Max tabs per session | `10` |
 | `SESSION_TIMEOUT_MS` | Session inactivity timeout (0 = never) | `600000` (10min) |
@@ -665,9 +624,9 @@ Browser behavior can be tuned in `camofox.config.json`:
 | `PROXY_COUNTRY` | Target country for proxy geo-targeting | - |
 | `PROXY_STATE` | Target state/region for proxy geo-targeting | - |
 | `TAB_INACTIVITY_MS` | Close tabs idle longer than this | `300000` (5min) |
-| `CAMOFOX_CRASH_REPORT_ENABLED` | Enable anonymized crash/hang telemetry (`false` to disable) | `true` |
+| `CAMOFOX_CRASH_REPORT_ENABLED` | Enable anonymized crash/hang telemetry | `false` |
 | `CAMOFOX_CRASH_REPORT_URL` | Telemetry endpoint ([self-hosted endpoint](#self-hosted-telemetry-endpoint)) | `https://camofox-telemetry.askjo.workers.dev/report` |
-| `CAMOFOX_CRASH_REPORT_REPO` | GitHub repo for telemetry issues | `jo-inc/camofox-browser` |
+| `CAMOFOX_CRASH_REPORT_TOKEN` | Producer credential for the explicitly configured HTTPS relay. The Worker sets the destination via `GH_REPO`. | - |
 | `CAMOFOX_CRASH_REPORT_RATE_LIMIT` | Max telemetry reports per hour | `10` |
 | `ENABLE_VNC` | Enable VNC plugin for interactive browser access (`1`) | - |
 | `VNC_PASSWORD` | Password for VNC access (recommended in production) | - |
@@ -703,7 +662,7 @@ Browser Instance (Camoufox)
         \-- Tab (amazon.com)
 ```
 
-Sessions auto-expire after 30 minutes of inactivity. The browser itself shuts down after 5 minutes with no active sessions, and relaunches on the next request.
+Sessions auto-expire after 10 minutes of inactivity. The browser itself shuts down after 5 minutes with no active sessions, and relaunches on the next request.
 
 When a session's tab limit is reached, the oldest/least-used tab is automatically recycled instead of returning an error -- so long-running agent sessions don't hit dead ends.
 
@@ -721,11 +680,13 @@ Zero credentials, private keys, API tokens, or signing keys ship in this package
 
 ### Cookie import is disabled by default
 
-The cookie import endpoint (`POST /sessions/:userId/cookies`) is gated behind `CAMOFOX_API_KEY`. If this env var is not set, the server rejects all cookie import requests with HTTP 403. Cookie files are read from a sandboxed directory (`~/.camofox/cookies/`) with path traversal protection -- attempts to escape the directory are blocked. Max 500 cookies per request, 5MB file size limit.
+The cookie import endpoint (`POST /sessions/:userId/cookies`) is gated behind `CAMOFOX_API_KEY`. If this env var is not set, production and remote imports are rejected. Development loopback requests can import explicitly. Cookie files are read from a sandboxed directory (`~/.camofox/cookies/`) with path traversal protection -- attempts to escape the directory are blocked. Max 500 cookies per request, 5MB file size limit.
 
 ### Access control
 
-`CAMOFOX_ACCESS_KEY` provides global bearer token authentication for all routes (except `/health`). When set, every request must include `Authorization: Bearer <key>`. Recommended for any deployment beyond localhost.
+Run one remote listener, access credential and private profile volume per tenant. Remote binding requires a configured owner and allowed origins. The server assigns that owner and rejects conflicting user IDs. MCP and OpenClaw adapters configured with that tenant must serve only its authorized callers. Terminate TLS at authenticated ingress. The health route is public. Maintenance requires the admin credential.
+
+Stage uploads under `CAMOFOX_UPLOADS_DIR/<first 32 lowercase hex characters of SHA-256(tenantId)>/` in a directory writable only by the trusted staging service. Scoped uploads accept up to eight regular files, 20 MiB total, modified within the last day. Set filesystem quotas on the staging, profile and browser temporary volumes.
 
 ### Binary download
 
@@ -733,7 +694,7 @@ The Camoufox browser engine (~300MB) is downloaded at `npm install` time by [`ca
 
 ### Telemetry
 
-Anonymized crash/hang telemetry is sent to a Cloudflare Worker endpoint. The endpoint source is [in this repo](workers/crash-reporter/index.ts) and auditable. Verification: `GET /source` on the endpoint returns the deployed commit hash and sha256 so you can compare against the repo. The reporter ([`lib/reporter.js` L28-290](lib/reporter.js#L28-L290)) applies paranoid anonymization: private domains are HMAC-hashed (not reversible), paths are stripped, tokens/IPs/emails are redacted. No page content, cookies, or user data is ever sent. Disable with `CAMOFOX_CRASH_REPORT_ENABLED=false` or point to your own endpoint with `CAMOFOX_CRASH_REPORT_URL`.
+The crash reporter is opt-in. Supply `CAMOFOX_CRASH_REPORT_ENABLED=true` to enable it. A self-hosted relay authenticates producers, applies a distributed delivery budget and publishes a server-owned issue template. Review log, relay and destination retention separately.
 
 ### Session persistence
 
@@ -741,7 +702,7 @@ The persistence plugin saves cookies and localStorage to `~/.camofox/profiles/<h
 
 ### Network access
 
-Outbound connections are made to: (1) URLs the agent navigates to (core functionality), (2) the telemetry endpoint (anonymized, opt-out available). Inbound: the REST API on port 9377, bound to all interfaces by default or to `CAMOFOX_BIND_HOST` when configured, optionally protected by `CAMOFOX_ACCESS_KEY`.
+The REST listener defaults to loopback. Browser contexts can restrict HTTP requests to approved origins and block WebSockets and service workers. Enforce resolved destinations, redirect hops and all browser-process traffic at an egress proxy or firewall that denies private addresses, metadata endpoints and the control plane. Configure a private temporary volume with a hard quota for each instance, including any opt-in local downloads. The server does not sweep other processes' temporary profiles.
 
 ### Subprocess usage
 

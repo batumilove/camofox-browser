@@ -98,6 +98,7 @@ describe('lib/plugins', () => {
     }
 
     function makePlugin(pluginsDir, name, source, metadata = null) {
+      fs.writeFileSync(path.join(pluginsDir, 'package.json'), JSON.stringify({ type: 'module' }));
       const pluginDir = path.join(pluginsDir, name);
       fs.mkdirSync(pluginDir, { recursive: true });
       fs.writeFileSync(path.join(pluginDir, 'index.js'), source);
@@ -136,13 +137,6 @@ describe('lib/plugins', () => {
         env: { ENABLE_TEST_PLUGIN: '1' },
       });
 
-      // Assert the load/skip decision, which is the unit under test: the
-      // env-override gate runs (and logs) before the plugin's index.js is
-      // imported. We do not assert on the registration itself because jest's
-      // experimental VM modules cannot dynamic-import an ESM file from the
-      // temp dir, which would make the test flaky for reasons unrelated to
-      // the gate. The "plugin enabled by environment" log fires only when the
-      // gate decides to load a config-disabled plugin from its env var.
       expect(ctx.log).toHaveBeenCalledWith('info', 'plugin enabled by environment', {
         plugin: 'env-enabled',
         envVar: 'ENABLE_TEST_PLUGIN',
@@ -181,35 +175,19 @@ describe('lib/plugins', () => {
       expect(app.loaded).toEqual([]);
     });
 
-    test('returns empty array when plugins directory does not exist', async () => {
-      // loadPlugins checks the hardcoded PLUGINS_DIR, not tmpDir.
-      // We test by providing a mock ctx -- if no plugins/ dir exists
-      // relative to lib/, it would still load the real plugins.
-      // Instead, test via the actual project's plugin loader.
-      const ctx = makeMockCtx();
-      const app = {};
-
-      // This tests the real plugin loading -- should return the project's actual plugins
-      const loaded = await loadPlugins(app, ctx);
-      expect(Array.isArray(loaded)).toBe(true);
-      // Each loaded plugin should be a string
-      for (const name of loaded) {
-        expect(typeof name).toBe('string');
-      }
+    test('accepts an empty allowlist without a plugins directory', async () => {
+      const configPath = path.join(tmpDir, 'config.json');
+      fs.writeFileSync(configPath, JSON.stringify({ plugins: [] }));
+      await expect(loadPlugins({}, makeMockCtx(), { configPath, pluginsDir: path.join(tmpDir, 'absent') }))
+        .resolves.toEqual([]);
     });
 
-    test('loadPlugins registers plugins and logs them', async () => {
-      const ctx = makeMockCtx();
-      const app = {};
-
-      const loaded = await loadPlugins(app, ctx);
-      // Verify that log was called for each loaded plugin
-      if (loaded.length > 0) {
-        const pluginLoadedCalls = ctx.log.mock.calls.filter(
-          ([level, msg]) => level === 'info' && msg === 'plugin loaded'
-        );
-        expect(pluginLoadedCalls.length).toBe(loaded.length);
-      }
+    test('requires a valid allowlist and all configured entrypoints', async () => {
+      const configPath = path.join(tmpDir, 'config.json');
+      const options = { configPath, pluginsDir: tmpDir };
+      await expect(loadPlugins({}, makeMockCtx(), options)).rejects.toThrow('allowlist');
+      fs.writeFileSync(configPath, JSON.stringify({ plugins: ['required'] }));
+      await expect(loadPlugins({}, makeMockCtx(), options)).rejects.toThrow('Required plugin missing');
     });
   });
 

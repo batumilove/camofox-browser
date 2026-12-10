@@ -23,7 +23,9 @@
  */
 
 import fs from 'node:fs';
-import { describe, expect, test } from '@jest/globals';
+import { runInNewContext } from 'node:vm';
+import { EventEmitter } from 'node:events';
+import { describe, expect, jest, test } from '@jest/globals';
 
 const source = fs.readFileSync(new URL('../../server.js', import.meta.url), 'utf8');
 
@@ -70,6 +72,30 @@ function blockRange(text, pattern, from) {
 describe('popup registration rollback', () => {
   const handler = extractPopupHandler(source);
   const popupHandler = handler.text;
+
+  test('a failing created hook releases capacity and closes the unpublished popup', () => {
+    const tabGroups = new Map([['group', new Map()]]);
+    const sessions = new Map([['reader', { tabGroups }]]);
+    const release = jest.fn();
+    const safePageClose = jest.fn(async () => {});
+    const pluginEvents = new EventEmitter();
+    pluginEvents.on('tab:created', () => { throw new Error('fixture hook failed'); });
+    const attach = runInNewContext('(' + popupHandler + ')', {
+      sessions, pluginEvents, safePageClose, normalizeUserId: String,
+      capacityReservations: { reserveTab: () => release },
+      fly: { makeTabId: () => 'popup' }, createTabState: page => ({ page }),
+      getTabGroup: (session, key) => session.tabGroups.get(key),
+      getSessionTabCount: () => 1, getTotalTabCount: () => 1, safePageUrl: () => '',
+      log: jest.fn(), attachDownloadListener: jest.fn(), refreshActiveTabsGauge: jest.fn(),
+    });
+    const opener = new EventEmitter();
+    const popup = new EventEmitter();
+    attach(opener, 'reader', 'group');
+    opener.emit('popup', popup);
+    expect(tabGroups.size).toBe(0);
+    expect(safePageClose).toHaveBeenCalledWith(popup);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
 
   test('attachPopupHandler exists and publishes to a tab group', () => {
     expect(popupHandler).toContain('popupGroup.set(popupTabId, popupTabState)');

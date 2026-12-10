@@ -110,6 +110,17 @@ describe('tracing', () => {
     expect(fs.existsSync(small)).toBe(true);
   });
 
+  test('enforces the aggregate budget across owners, oldest first', () => {
+    const first = path.join(ensureTracesDir(baseDir, 'first'), 'old.zip');
+    const second = path.join(ensureTracesDir(baseDir, 'second'), 'current.zip');
+    fs.writeFileSync(first, 'older');
+    fs.utimesSync(first, new Date(0), new Date(0));
+    fs.writeFileSync(second, 'new');
+    expect(sweepOldTraces({ baseDir, maxTotalBytes: 5 }).removedQuota).toBe(1);
+    expect(fs.existsSync(first)).toBe(false);
+    expect(fs.existsSync(second)).toBe(true);
+  });
+
   test('sweepOldTraces is a no-op when baseDir does not exist', () => {
     const ghost = path.join(baseDir, 'does-not-exist');
     const result = sweepOldTraces({ baseDir: ghost, ttlMs: 1, maxBytesPerFile: 1 });

@@ -44,8 +44,8 @@ describe('profile persistence helpers', () => {
     };
 
     const context = {
-      storageState: jest.fn(async ({ path: targetPath }) => {
-        await fs.writeFile(targetPath, JSON.stringify(storageState, null, 2));
+      storageState: jest.fn(async () => {
+        return storageState;
       }),
     };
 
@@ -63,8 +63,8 @@ describe('profile persistence helpers', () => {
     expect(loadedPath).toBe(result.storageStatePath);
 
     const meta = JSON.parse(await fs.readFile(result.metaPath, 'utf8'));
-    expect(meta.userId).toBe('user-1');
-    expect(meta.storageStatePath).toBe(result.storageStatePath);
+    expect(Object.keys(meta)).toEqual(['updatedAt']);
+    expect((await fs.stat(result.storageStatePath)).mode & 0o777).toBe(0o600);
   });
 
   test('loadPersistedStorageState ignores invalid JSON files', async () => {
@@ -80,8 +80,8 @@ describe('profile persistence helpers', () => {
       cookies: [{ name: 'orig', value: 'v1', domain: '.example.com', path: '/' }],
     };
     const goodContext = {
-      storageState: jest.fn(async ({ path: targetPath }) => {
-        await fs.writeFile(targetPath, JSON.stringify(originalState, null, 2));
+      storageState: jest.fn(async () => {
+        return originalState;
       }),
     };
     const first = await persistStorageState({
@@ -117,11 +117,11 @@ describe('profile persistence helpers', () => {
 
   test('concurrent persists use collision-resistant temporary paths', async () => {
     const now = jest.spyOn(Date, 'now').mockReturnValue(1234567890);
-    const targets = [];
+    const calls = [];
     const makeContext = () => ({
-      storageState: jest.fn(async ({ path: targetPath }) => {
-        targets.push(targetPath);
-        await fs.writeFile(targetPath, JSON.stringify({ cookies: [], origins: [] }));
+      storageState: jest.fn(async () => {
+        calls.push(1);
+        return { cookies: [], origins: [] };
       }),
     });
 
@@ -134,14 +134,15 @@ describe('profile persistence helpers', () => {
       now.mockRestore();
     }
 
-    expect(new Set(targets).size).toBe(2);
+    expect(calls).toHaveLength(2);
+    expect(await loadPersistedStorageState(tmpDir, 'same-user')).toBeDefined();
   });
 
   test('superseded checkpoint is discarded before publication', async () => {
     const staleState = { cookies: [{ name: 'stale', value: '1' }], origins: [] };
     const context = {
-      storageState: jest.fn(async ({ path: targetPath }) => {
-        await fs.writeFile(targetPath, JSON.stringify(staleState));
+      storageState: jest.fn(async () => {
+        return staleState;
       }),
     };
 

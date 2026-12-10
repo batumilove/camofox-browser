@@ -97,7 +97,7 @@ describe('/upload source contract', () => {
 
   test('delegates path validation to the upload-root resolver', () => {
     expect(serverSrc).toMatch(/import \{ resolveUploadPaths \} from '\.\/lib\/upload-paths\.js';/);
-    expect(serverSrc).toMatch(/resolveUploadPaths\(\{ uploadsDir: CONFIG\.uploadsDir, filePaths:/);
+    expect(serverSrc).toMatch(/resolveUploadPaths\(\{\s*uploadsDir: CONFIG\.uploadsDir,\s*tenantId: req\.tenantId,\s*filePaths:/);
   });
 
   test('strategy 1 sets files directly on an existing input[type=file]', () => {

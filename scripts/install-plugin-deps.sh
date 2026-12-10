@@ -1,35 +1,16 @@
 #!/bin/sh
 # Install system packages declared by plugins listed in camofox.config.json.
 # Each plugin can have an apt.txt (one package per line) and a post-install.sh.
-# If no config file or no plugins key, installs deps for all plugins in plugins/.
+# Build dependencies only for plugins explicitly named in the validated configuration.
+set -eu
 
-set -e
-
-CONFIG="/app/camofox.config.json"
+cd /app
 PLUGINS_DIR="/app/plugins"
-
-# Read plugin list from camofox.config.json, or fall back to all plugin dirs
-if [ -f "$CONFIG" ] && command -v node >/dev/null 2>&1; then
-  PLUGIN_LIST=$(node -e "
-    const c = JSON.parse(require('fs').readFileSync('$CONFIG','utf-8'));
-    if (Array.isArray(c.plugins)) {
-      console.log(c.plugins.join(' '));
-    } else if (c.plugins && typeof c.plugins === 'object') {
-      console.log(Object.keys(c.plugins).join(' '));
-    }
-  " 2>/dev/null || echo "")
-fi
-
-if [ -z "$PLUGIN_LIST" ]; then
-  # No config or no plugins key -- use all plugin directories
-  PLUGIN_LIST=""
-  for d in "$PLUGINS_DIR"/*/; do
-    [ -d "$d" ] || continue
-    name=$(basename "$d")
-    case "$name" in _*|.*) continue ;; esac
-    PLUGIN_LIST="$PLUGIN_LIST $name"
-  done
-fi
+PLUGIN_LIST=$(node --input-type=module -e '
+  import { readPluginConfig } from "./lib/plugins.js";
+  const { list, configs } = readPluginConfig();
+  console.log([...new Set([...list, ...configs.keys()])].join(" "));
+')
 
 echo "[install-plugin-deps] Plugins:$PLUGIN_LIST"
 

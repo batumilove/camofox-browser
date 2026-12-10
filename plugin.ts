@@ -227,8 +227,8 @@ export default function register(api: PluginApi) {
       description: def.description,
       parameters: def.inputSchema,
       async execute(_id, params) {
-        const userId = ctx.agentId || fallbackUserId;
         const cfg = loadConfig();
+        const userId = cfg.tenantId || ctx.agentId || fallbackUserId;
         const { spec, payload } = await runTool(
           def.name,
           params as Record<string, unknown>,

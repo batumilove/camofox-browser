@@ -129,8 +129,8 @@ export default function register(api) {
             description: def.description,
             parameters: def.inputSchema,
             async execute(_id, params) {
-                const userId = ctx.agentId || fallbackUserId;
                 const cfg = loadConfig();
+                const userId = cfg.tenantId || ctx.agentId || fallbackUserId;
                 const { spec, payload } = await runTool(def.name, params, { userId, sessionKey: ctx.sessionKey }, baseUrl, cfg);
                 return { content: adaptResponse(spec, payload) };
             },

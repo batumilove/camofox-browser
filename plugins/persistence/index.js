@@ -29,12 +29,14 @@
  */
 
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import {
+  expireProfile,
   getUserPersistencePaths,
   loadPersistedStorageState,
   persistStorageState,
 } from '../../lib/persistence.js';
-import { importBootstrapCookies } from '../../lib/cookies.js';
+import { userTracesDir } from '../../lib/tracing.js';
 
 async function removeIfExists(p) {
   try {
@@ -58,6 +60,9 @@ export async function register(app, ctx, pluginConfig = {}) {
 
   // IndexedDB capture is opt-in because it may persist large amounts of
   // application data and make checkpoints significantly slower.
+  const ttlDays = pluginConfig.ttlDays ?? 0;
+  if (!Number.isSafeInteger(ttlDays) || ttlDays < 0) throw new Error('Expected non-negative persistence.ttlDays');
+  const ttlMs = ttlDays * 86400000;
   const indexedDB = pluginConfig.indexedDB === true;
   ctx.persistenceStorageStateOptions = indexedDB ? { indexedDB: true } : undefined;
 
@@ -72,7 +77,7 @@ export async function register(app, ctx, pluginConfig = {}) {
   const activeSessions = new Map(); // userId -> context
   const checkpointQueues = new Map(); // userId -> { running, pending }
   const checkpointPromises = new Map(); // userId -> queue-drain promise (may outlive caller timeout)
-  const resettingUsers = new Set();
+  const resettingUsers = ctx.resettingUsers;
   const checkpointEpochs = new Map();
   const publicationTails = new Map();
   const checkpointTimeoutMs = Number.isFinite(Number(pluginConfig.checkpointTimeoutMs))
@@ -97,18 +102,52 @@ export async function register(app, ctx, pluginConfig = {}) {
     return epoch;
   }
 
-  async function withPublicationLock(userId, operation) {
-    const previous = publicationTails.get(userId) || Promise.resolve();
+  async function withDirectoryLock(userDir, operation) {
+    const previous = publicationTails.get(userDir) || Promise.resolve();
     let release;
     const gate = new Promise(resolve => { release = resolve; });
-    publicationTails.set(userId, gate);
+    publicationTails.set(userDir, gate);
     await previous.catch(() => {});
     try {
       return await operation();
     } finally {
       release();
-      if (publicationTails.get(userId) === gate) publicationTails.delete(userId);
+      if (publicationTails.get(userDir) === gate) publicationTails.delete(userDir);
     }
+  }
+
+  function withPublicationLock(userId, operation) {
+    return withDirectoryLock(getUserPersistencePaths(profileDir, userId).userDir, operation);
+  }
+
+  if (ttlMs) {
+    let sweeping = false;
+    let timer;
+    async function sweep() {
+      if (sweeping) return;
+      sweeping = true;
+      try {
+        const entries = await fs.opendir(profileDir);
+        for await (const entry of entries) {
+          if (!entry.isDirectory() || !/^[a-f0-9]{32}$/.test(entry.name)) continue;
+          const dir = path.resolve(profileDir, entry.name);
+          await withDirectoryLock(dir, async () => {
+            const users = [...activeSessions.keys(), ...ctx.sessionCreations.keys()];
+            if (users.some(userId => getUserPersistencePaths(profileDir, userId).userDir === dir)) return;
+            await expireProfile(dir, ttlMs);
+          });
+        }
+      } catch (err) {
+        if (err.code !== 'ENOENT') log('warn', 'profile retention sweep failed');
+      } finally {
+        sweeping = false;
+      }
+    }
+    events.on('server:started', () => {
+      void sweep();
+      timer = setInterval(sweep, 3600000).unref();
+    });
+    events.on('server:shutdown', () => clearInterval(timer));
   }
 
   async function persistCheckpoint({ userId, context, reason, storageState, epoch }) {
@@ -201,6 +240,8 @@ export async function register(app, ctx, pluginConfig = {}) {
     if (resettingUsers.has(userId)) return;
     const storageStatePath = await withPublicationLock(userId, async () => {
       bumpCheckpointEpoch(userId);
+      const { userDir } = getUserPersistencePaths(profileDir, userId);
+      if (await expireProfile(userDir, ttlMs)) return;
       return loadPersistedStorageState(profileDir, userId, logger);
     });
     if (storageStatePath) {
@@ -209,25 +250,9 @@ export async function register(app, ctx, pluginConfig = {}) {
     }
   });
 
-  // After session is created: import bootstrap cookies if no persisted state,
-  // and track the context for later checkpointing
-  events.on('session:created', async ({ userId, context }) => {
+  events.on('session:created', ({ userId, context }) => {
     bumpCheckpointEpoch(userId);
     activeSessions.set(userId, context);
-
-    // If no persisted state was restored, try bootstrap cookies
-    const existingState = await loadPersistedStorageState(profileDir, userId, logger);
-    if (!existingState) {
-      const result = await importBootstrapCookies({
-        cookiesDir: config.cookiesDir,
-        context,
-        logger,
-      });
-      if (result.imported > 0) {
-        log('info', 'bootstrap cookies imported', { userId, count: result.imported, source: result.source });
-        await checkpoint(userId, context, 'bootstrap_cookies');
-      }
-    }
   });
 
   // On cookie import: checkpoint
@@ -277,12 +302,14 @@ export async function register(app, ctx, pluginConfig = {}) {
 
     resettingUsers.add(userId);
     try {
+      await ctx.sessionCreations.get(userId)?.catch(() => {});
       const clearedLive = await ctx.destroySession(userId, { reason: 'storage_reset' });
       const removedPersisted = await withPublicationLock(userId, async () => {
         bumpCheckpointEpoch(userId);
-        const { storageStatePath, metaPath } = getUserPersistencePaths(profileDir, userId);
+        const { userDir, storageStatePath } = getUserPersistencePaths(profileDir, userId);
         const removed = await removeIfExists(storageStatePath);
-        await removeIfExists(metaPath);
+        await fs.rm(userDir, { recursive: true, force: true });
+        if (config.tracesDir) await fs.rm(userTracesDir(config.tracesDir, userId), { recursive: true, force: true });
         return removed;
       });
 

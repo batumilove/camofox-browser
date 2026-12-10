@@ -47,7 +47,7 @@ const BASE_URL = process.env.CAMOFOX_BASE_URL || `http://localhost:${CONFIG.port
 
 // Per-MCP-server userId so each host session gets an isolated camofox session
 // (cookie/storage partition). Falls back to a random id.
-const USER_ID = process.env.CAMOFOX_USER_ID || `mcp-${randomUUID()}`;
+const USER_ID = process.env.CAMOFOX_USER_ID || process.env.CAMOFOX_TENANT_ID?.trim() || `mcp-${randomUUID()}`;
 // sessionKey partitions tabs within a user (matches plugin.ts fallback "default").
 const SESSION_KEY = process.env.CAMOFOX_SESSION_KEY || "default";
 

@@ -23,6 +23,11 @@ fi
 
 cd "$(dirname "$0")"
 
+case "$(git remote get-url origin)" in
+  *[:/]jo-inc/camofox-browser|*[:/]jo-inc/camofox-browser.git) ;;
+  *) echo "The upstream npm publisher is disabled for this fork." >&2; exit 1 ;;
+esac
+
 # --- Pre-flight checks ---
 echo "🔍 Pre-flight checks..."
 
