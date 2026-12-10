@@ -10,6 +10,8 @@ on:
 jobs:
   unit:
     runs-on: ubuntu-latest
+    env:
+      CAMOFOX_SKIP_DOWNLOAD: '1'
     strategy:
       matrix:
         node-version: [24]
@@ -51,6 +53,8 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
+    env:
+      CAMOFOX_SKIP_DOWNLOAD: '1'
     strategy:
       matrix:
         node-version: [24]
@@ -68,20 +72,19 @@ jobs:
           npm ci
           npm install --no-save jest-junit
 
-      - name: Cache Playwright browsers
-        id: playwright-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
-
-      - name: Install browser
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps firefox
-
-      - name: Install browser system deps (cache hit)
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
+      - name: Install browser system dependencies
         run: npx playwright install-deps firefox
+
+      - name: Install the pinned Camoufox browser for fixtures
+        env:
+          CAMOUFOX_VERSION: '152.0.4'
+          CAMOUFOX_RELEASE: 'beta.28'
+          # SHA-256 published in the upstream GitHub release asset metadata.
+          CAMOUFOX_SHA256: 924f3109ccd6d47cd6a0384d67a345fadf975d48b6319f8dbbd5954c588982bd
+        run: |
+          cache="${XDG_CACHE_HOME:-$HOME/.cache}/camoufox"
+          sh scripts/install-camoufox.sh x86_64 "$CAMOUFOX_SHA256" "$cache"
+          "$cache/camoufox-bin" --version
 
       - name: Run e2e + browser-dependent unit tests
         run: |
