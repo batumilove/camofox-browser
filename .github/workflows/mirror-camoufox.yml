@@ -16,7 +16,7 @@ jobs:
       contents: write # creates the camoufox-backup-* mirror release in this repository
     env:
       GH_TOKEN: ${{ github.token }}
-      UPSTREAM_REPOSITORY: daijro/camoufox
+      UPSTREAM_REPOSITORY: daijro/camoucat
     steps:
       - name: Fetch and verify latest upstream release metadata
         id: upstream
@@ -30,8 +30,8 @@ jobs:
           source_tag=$(jq -er '.tag_name' upstream-release.json)
           source_url=$(jq -er '.html_url' upstream-release.json)
           mirror_tag="camoufox-backup-${source_id}"
-          asset_count=$(jq '[.assets[] | select(.name | test("^camoufox-[A-Za-z0-9._-]+\\.zip$"))] | length' upstream-release.json)
-          total_bytes=$(jq '[.assets[] | select(.name | test("^camoufox-[A-Za-z0-9._-]+\\.zip$")) | .size] | add // 0' upstream-release.json)
+          asset_count=$(jq '[.assets[] | select(.name | test("^camou(fox|cat)-[A-Za-z0-9._-]+\\.zip$"))] | length' upstream-release.json)
+          total_bytes=$(jq '[.assets[] | select(.name | test("^camou(fox|cat)-[A-Za-z0-9._-]+\\.zip$")) | .size] | add // 0' upstream-release.json)
 
           if [[ "$asset_count" -eq 0 ]]; then
             echo "No Camoufox zip assets found in upstream release ${source_tag}." >&2
@@ -83,7 +83,7 @@ jobs:
           mkdir -p "$assets_dir"
 
           while IFS=$'\t' read -r name url expected_size; do
-            if [[ ! "$name" =~ ^camoufox-[A-Za-z0-9._-]+\.zip$ ]]; then
+            if [[ ! "$name" =~ ^camou(fox|cat)-[A-Za-z0-9._-]+\.zip$ ]]; then
               echo "Unsafe or unexpected upstream asset name: $name" >&2
               exit 1
             fi
@@ -98,7 +98,7 @@ jobs:
               echo "Downloaded size mismatch for $name: expected $expected_size, got $actual_size." >&2
               exit 1
             fi
-          done < <(jq -r '.assets[] | select(.name | test("^camoufox-[A-Za-z0-9._-]+\\.zip$")) | [.name, .browser_download_url, .size] | @tsv' upstream-release.json)
+          done < <(jq -r '.assets[] | select(.name | test("^camou(fox|cat)-[A-Za-z0-9._-]+\\.zip$")) | [.name, .browser_download_url, .size] | @tsv' upstream-release.json)
 
           (
             cd "$assets_dir"
@@ -122,7 +122,7 @@ jobs:
               mirroredAt: $mirrored_at,
               assets: [
                 .assets[]
-                | select(.name | test("^camoufox-[A-Za-z0-9._-]+\\.zip$"))
+                | select(.name | test("^camou(fox|cat)-[A-Za-z0-9._-]+\\.zip$"))
                 | {name, size, sourceUrl: .browser_download_url}
               ]
             }' upstream-release.json > "$assets_dir/manifest.json"
